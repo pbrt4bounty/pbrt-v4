@@ -26,6 +26,475 @@
 
 namespace pbrt {
 
+#if defined (PBRT_WITH_DISNEY)
+// DisneyBxDF Definition
+class DisneyBxDF {
+  public:
+    // DisneyBxDF Public Methods
+    DisneyBxDF() = default;
+    PBRT_CPU_GPU
+    DisneyBxDF(SampledSpectrum color, Float eta, Float roughness, Float specular,
+               Float clearcoat, Float metallic, Float subsurface, Float sheen,
+               Float sheenTint, Float clearcoatGloss, Float specularTint,
+               Float anisotropic, Float transmission, Float Lum, bool isSpecular)
+        : Lum(Lum),
+          color(color),
+          eta(eta),
+          roughness(roughness),
+          specular(specular),
+          sheen(sheen),
+          clearcoat(clearcoat),
+          subsurface(subsurface),
+          metallic(metallic),
+          sheenTint(sheenTint),
+          clearcoatGloss(clearcoatGloss),
+          isSpecular(isSpecular),
+          anisotropic(anisotropic),
+          transmission(transmission),
+          specularTint(specularTint) {
+        // absorption = SampledSpectrum(0.f);
+        // metallic = 0.0f;
+        //  subsurface = 0.0f;
+        //  specular = 1.f;
+        //  roughness = 0.2f;
+        // specularTint = 0.0f;
+        // anisotropic = 0.0f;
+        // sheen = 0.0f;
+        // sheenTint = 0.0f;
+        // clearcoat = 0.0f;
+        // clearcoatGloss = 1.0f;
+        // transmission = 0.0f;
+        twoSided = true;
+        Vector2f a = aniso_to_axay();
+        ggx = TrowbridgeReitzDistribution(a.x, a.y);
+    }
+
+    PBRT_CPU_GPU
+    Float SchlickFresnel(Float u) const {
+        Float m = Clamp(1.f - u, 0.0f, 1.0f);
+        Float m2 = m * m;
+        return m2 * m2 * m;
+    }
+
+    PBRT_CPU_GPU
+    Float GTR1(Float cosTheta, Float a) const {
+        if (a >= 1.f)
+            return InvPi;
+        Float a2 = a * a;
+        Float t = 1.f + (a2 - 1) * cosTheta * cosTheta;
+        return (a2 - 1.f) / (Pi * logf(a2) * t);
+    }
+
+    PBRT_CPU_GPU
+    Float GTR2(Float cosTheta, Float a) const {
+        Float a2 = a * a;
+        Float t = 1.0f + (a2 - 1.0f) * cosTheta * cosTheta;
+        return a2 / (Pi * t * t);
+    }
+
+    PBRT_CPU_GPU
+    Float SmithGGXVN(Vector3f w, Float a) const {
+        Float a2 = a * a;
+        Float th = TanTheta(w);
+        Float th2 = th * th;
+        Float root = sqrtf(1.f + a2 * th2);
+        return 2.0f / (1.f + root);
+    }
+
+    PBRT_CPU_GPU
+    Float SchlickF0FromEta(Float eta) const { return Sqr(eta - 1.f) / Sqr(eta + 1.f); }
+
+    PBRT_CPU_GPU
+    Vector2f aniso_to_axay() const {
+        Float r2 = Sqr(roughness);
+        if (anisotropic == 0) 
+        {
+            Float a = std::max<Float>(0.001f, r2);
+            return Vector2f(a, a);
+        }
+        Float aspect = sqrtf(1.0f - 0.9f * anisotropic);
+        Float ax = std::max<Float>(0.001f, r2 / aspect);
+        Float ay = std::max<Float>(0.001f, r2 * aspect);
+        return Vector2f(ax, ay);
+    }
+
+    PBRT_CPU_GPU
+    Float calc_eta() const {
+        Float eta_m = eta;
+        if (isSpecular)
+            eta_m = (2.0f / (1.0f - sqrtf(0.08f * specular))) - 1.0f;
+        eta_m = std::max<Float>(1.001f, eta_m);
+        return eta_m;
+    }
+
+    PBRT_CPU_GPU
+    Vector3f SampleCoating(Vector3f wo, Point2f u) const {
+        Float gloss = Lerp(clearcoatGloss, 0.1f, 0.001f);
+        Float alpha2 = gloss * gloss;
+        Float cosTheta = sqrtf(std::max<Float>(
+            0.0001f, (1.0f - powf(alpha2, 1.0f - u.x)) / (1.0f - alpha2)));
+        Float sinTheta = sqrtf(std::max<Float>(0.0001f, 1.0f - cosTheta * cosTheta));
+        Float phi = 2.0f * Pi * u.y;
+
+        // half vector
+        Vector3f wh = Vector3f(sinTheta * cosf(phi), sinTheta * sinf(phi), cosTheta);
+        if (CosTheta(wo) * CosTheta(wh) <= 0.0f)
+            wh *= -1.f;
+        // reflect
+        return Normalize(2.0f * Dot(wh, wo) * wh - wo);  
+    }
+
+    PBRT_CPU_GPU
+    void ComputeWeights(Float &sr, Float &dr, Float &dt, Float &cr, Float &trr, Float &tsr,
+                        Float frDielectric, BxDFReflTransFlags sampleFlags) const {
+        Float m = metallic;
+        Float d = (1.0f - metallic);
+        Float t = (1.f - transmission);
+
+        Float drw = (1.f-subsurface)*d;
+        Float dtw = subsurface*d;
+
+        Float specR = frDielectric;
+        Float specT = 1.f - specR;
+
+        Float sw = m + d;
+        Float cw = clearcoat;
+
+        if (!(sampleFlags & BxDFReflTransFlags::Reflection)) {
+            drw = 0; specR = 0; cw = 0; sw = 0;
+        }
+        if (!(sampleFlags & BxDFReflTransFlags::Transmission)) {
+            dtw = 0; specT = 0;
+        }
+        Float norm = 1.f;
+        //brdf
+        if (sw == 0 && drw == 0 && dtw == 0 && cw == 0)
+            norm = 0;
+        else
+            norm = 1.0f / (sw + drw + dtw + cw);
+        sr = sw * norm * t;
+        dr = drw * norm * t;
+        dt = dtw * norm * t;
+        cr = cw * norm * t;
+        //bsdf
+        if (specR == 0 && specT == 0)
+            norm = 0;
+        else
+            norm = 1.f / (specR + specT);
+        trr = specR * norm * transmission;
+        tsr = specT * norm * transmission;
+    }
+
+    PBRT_CPU_GPU
+    SampledSpectrum DisneyDiffuseF(Vector3f wo, Vector3f wi, Vector3f wh) const {
+        Float rc = std::max<Float>(0.001f, roughness);
+        Float Fo = SchlickFresnel(CosTheta(wo)), Fi = SchlickFresnel(CosTheta(wi));
+        Float c2 = Dot(wi, wh);
+        Float Fd90 = 0.5f + 2.f * rc * c2 * c2;
+        Float Fd = Lerp(Fi, 1.0f, Fd90) * Lerp(Fo, 1.0f, Fd90);
+
+        return color * InvPi * Fd * (1.0f - metallic)*(1.f-subsurface);
+    }
+
+    PBRT_CPU_GPU
+    SampledSpectrum DisneySubsurfaceF(Vector3f wo, Vector3f wi, Vector3f wh) const {
+        Float rc = std::max<Float>(0.001f, roughness);
+        Float FL = SchlickFresnel(AbsCosTheta(wi)); Float FV = SchlickFresnel(AbsCosTheta(wo));
+        Float c2 = Dot(wi, wh);
+        Float Fss90 = 0.5f + 2.f * rc * c2 * c2;
+        Float Fss = Lerp(FL, 1.0f, Fss90) * Lerp(FV, 1.0f, Fss90);
+        // SampledSpectrum s = Pow(color, 0.5f);//for inside medium?
+        SampledSpectrum s = color;
+        return InvPi * s * Fss * (1.f - metallic) * subsurface;
+    }
+
+    PBRT_CPU_GPU
+    SampledSpectrum BRDF_F(Vector3f wo, Vector3f wi, TransportMode mode) const {
+        
+        Float cosTheta_o = CosTheta(wo), cosTheta_i = CosTheta(wi);
+        bool reflect = cosTheta_i * cosTheta_o > 0;
+        
+        SampledSpectrum bsdf(0);
+        SampledSpectrum brdf(0);
+
+        SampledSpectrum Ctint = Lum > 0 ? (color / Lum) : SampledSpectrum(1.f);
+        Float eta_m = calc_eta();
+        //bsdf
+        if (transmission > 0) {
+            Float etap = 1.f;
+            if (!reflect)
+                etap = cosTheta_o > 0 ? eta_m : (1.f / eta_m);
+            Vector3f wh = wi * etap + wo;
+            wh = Normalize(wh);
+            wh = FaceForward(wh, Normal3f(0, 0, 1));
+            bool calc = true;
+            // Discard backfacing microfacets
+            if (Dot(wh, wi) * cosTheta_i < 0 || Dot(wh, wo) * cosTheta_o < 0)
+                calc = false;
+            if (calc)
+            if (reflect) {
+                Float D = ggx.D(wh);
+                SampledSpectrum F = SampledSpectrum(FrDielectric(Dot(wo, wh), eta_m));// dielectric fresnel
+                Float G = ggx.G(wo,wi);
+                Float J = 1.f / std::abs(4.f * CosTheta(wo) * CosTheta(wi));
+                bsdf = (D * F * G) * J;
+            } else {
+                Float F = FrDielectric(Dot(wo, wh), eta_m);
+                Float D = ggx.D(wh);
+                Float G = ggx.G(wo,wi);
+                Float denom = Sqr(Dot(wi, wh) + Dot(wo, wh) / etap);
+                SampledSpectrum specColor = Pow(color, 0.5f);
+                SampledSpectrum ft(specColor * (1.f - F) * D * G *
+                                   std::abs(Dot(wi, wh) * Dot(wo, wh) /
+                                            (CosTheta(wi) * CosTheta(wo) * denom)));
+                if (mode == TransportMode::Radiance)
+                    ft /= Sqr(etap);
+                bsdf = SampledSpectrum(ft);
+            }
+        }
+        //brdf
+        if (transmission < 1.f)
+        if (!reflect) {
+            // transmittance
+            if (subsurface > 0.0f) {
+                Vector3f wh = wi + wo;
+                wh = Normalize(wh);
+                SampledSpectrum subs = DisneySubsurfaceF(wo, wi, wh);
+                brdf = subs;
+            }
+        } else {
+            if (wo.z < 0) {
+                wo = -wo;
+                wi = -wi;
+            }
+            Vector3f wh = wi + wo;
+            wh = Normalize(wh);
+            wh = FaceForward(wh, Normal3f(0, 0, 1));
+                       
+            Float FH = SchlickFresnel(Dot(wi, wh));
+
+            // main reflection
+            Float D = ggx.D(wh);
+            SampledSpectrum FD =SampledSpectrum(FrDielectric(Dot(wo, wh), eta_m));//dielectric fresnel
+            if (specularTint>0)
+            {
+                SampledSpectrum Cspec0 = SchlickF0FromEta(eta_m) * Ctint;
+                SampledSpectrum SchlickF = Lerp(FH, Cspec0, SampledSpectrum(1));
+                FD = Lerp(specularTint, FD, SchlickF);
+            }
+            SampledSpectrum FM = Lerp(FH, color, SampledSpectrum(1.f));//metallic fresnel
+            
+            SampledSpectrum F = Lerp(metallic, FD, FM);
+            Float G = ggx.G(wo,wi);
+
+            // coating
+            Float Dc = GTR1(CosTheta(wh), Lerp(clearcoatGloss, .1f, .001f));
+            Float Fc = Lerp(FH, .04f, 1.0f);
+            Float Gc = SmithGGXVN(wo, .25f) * SmithGGXVN(wi, .25f);
+
+            Float J = 1.f / std::abs(4.f * CosTheta(wo) * CosTheta(wi));
+            SampledSpectrum spec = (D * F * G) * J;
+            SampledSpectrum diffuse = DisneyDiffuseF(wo, wi, wh);
+            Float coat = (Dc * Fc * Gc) * J;
+            SampledSpectrum coating = SampledSpectrum(clearcoat * coat);// * 0.25
+            
+            // sheen
+            SampledSpectrum tintF = Lerp(sheenTint, SampledSpectrum(1), Ctint);
+            SampledSpectrum sheenC = FH * sheen * tintF;
+
+            brdf = diffuse + sheenC + spec + coating;
+        }
+        return Lerp(transmission, brdf, bsdf);
+    }
+
+    PBRT_CPU_GPU
+    SampledSpectrum f(Vector3f wo, Vector3f wi, TransportMode mode) const {
+        return BRDF_F(wo, wi, mode);
+    }
+
+    PBRT_CPU_GPU
+    pstd::optional<BSDFSample> Sample_f(
+        Vector3f wo, Float uc, Point2f u, TransportMode mode,
+        BxDFReflTransFlags sampleFlags = BxDFReflTransFlags::All) const {
+        bool flip = false;
+        
+        Vector3f wi(0, 0, 0);
+        BxDFFlags flag = BxDFFlags::Unset;
+
+        Vector3f wm = ggx.Sample_wm(wo, u);
+        Float eta_m = calc_eta();
+
+        Float F = FrDielectric(Dot(wo, wm), eta_m);
+        Float sr, cr, dr, dt, trr, tsr;
+        ComputeWeights(sr, dr, dt, cr, trr, tsr, F, sampleFlags);
+
+        Float coatingTh = sr + cr;
+        Float diffuseTh = coatingTh + dr;
+        Float subsurfaceTh = diffuseTh + dt;
+        Float trrTh = subsurfaceTh + trr;
+        Float tsrTh = trrTh + tsr;
+
+        Float etap = 1.f;
+        if (uc <= sr) {
+            if (wo.z < 0) {
+                wo = -wo;
+                flip = true;
+            }
+            wm = ggx.Sample_wm(wo, u);
+            // specular reflection sampling
+            if (CosTheta(wo) * CosTheta(wm) <= 0.0f)
+                wm = -wm;
+            wi = Reflect(wo, wm);
+            if (!SameHemisphere(wo, wi))
+                return {};
+            flag = BxDFFlags::GlossyReflection;
+        } else if (uc > sr && uc <= coatingTh) {
+            if (wo.z < 0) {
+                wo = -wo;
+                flip = true;
+            }
+            // coating reflection sampling
+            wi = SampleCoating(wo, u);
+            if (!SameHemisphere(wo, wi))
+                return {};
+            flag = BxDFFlags::GlossyReflection;
+        } else if (uc > coatingTh && uc <= diffuseTh) {
+            // diffuse reflection sampling
+            wi = SampleCosineHemisphere(u);
+            if (wo.z < 0)
+                wi.z *= -1;
+            flag = BxDFFlags::DiffuseReflection;
+
+        } else if (uc > diffuseTh && uc <= subsurfaceTh) {
+            // diffuse Transmission sampling
+            wi = SampleCosineHemisphere(u);
+            if (wo.z > 0)
+                wi.z *= -1;
+            flag = BxDFFlags::DiffuseTransmission;
+        } else if (uc > subsurfaceTh && uc <= trrTh) 
+        {
+            // specular reflection sampling
+            if (CosTheta(wo) * CosTheta(wm) <= 0.0f)
+                wm = -wm;
+            wi = Reflect(wo, wm);
+            if (!SameHemisphere(wo, wi))
+                return {};
+            flag = BxDFFlags::GlossyReflection;
+        } else if (uc > trrTh && uc <= tsrTh) {
+            if (wm.z < 0.0)
+                wm = -wm;
+            bool tir = !Refract(wo, (Normal3f)wm, eta_m, &etap, &wi);
+            if (SameHemisphere(wo, wi) || wi.z == 0 || tir)
+                return {};
+            flag = BxDFFlags::GlossyTransmission;
+        }
+        else
+            return {};
+
+        Float pdf = BRDF_PDF(wo, wi, sampleFlags);
+        SampledSpectrum fd = BRDF_F(wo, wi, mode);
+        if (flip)
+            wi = -wi;
+        return BSDFSample(fd, wi, pdf, flag, etap);
+    }
+    
+    PBRT_CPU_GPU
+    Float BRDF_PDF(Vector3f wo, Vector3f wi, BxDFReflTransFlags sampleFlags) const {
+        
+        Float cosTheta_o = CosTheta(wo), cosTheta_i = CosTheta(wi);
+        bool reflect = cosTheta_i * cosTheta_o > 0;
+        Float eta_m = calc_eta();
+        float etap = 1.f;
+        if (!reflect)
+            etap = cosTheta_o > 0 ? eta_m : (1.f / eta_m);
+        
+        Vector3f wh = wi * etap + wo;
+        wh = Normalize(wh);
+        wh = FaceForward(wh, Normal3f(0, 0, 1));
+        
+        Float F = FrDielectric(Dot(wo, wh), eta_m);
+        Float sr, cr, dr, dt, trr, tsr;
+        ComputeWeights(sr, dr, dt, cr, trr, tsr, F, sampleFlags);
+
+        if (reflect) {
+            Float J = 1.0f / (4.f * AbsDot(wo, wh));
+            Float pdfSpecTrans = ggx.PDF(wo, wh) * J;
+
+            if (wo.z < 0) {
+                wo = -wo;
+                wi = -wi;
+                wh = wi + wo;
+                wh = Normalize(wh);
+                wh = FaceForward(wh, Normal3f(0, 0, 1));
+            }
+
+            Float absCosWh = AbsCosTheta(wh);
+            J = 1.0f / (4.f * AbsDot(wo, wh));
+
+            Float pdfSpec = ggx.PDF(wo, wh) * J;
+            Float pdfDiff = CosineHemispherePDF(AbsCosTheta(wi));
+
+            Float Dc = GTR1(absCosWh, Lerp(clearcoatGloss, .1f, .001f));
+            Float pdfCc = (Dc * absCosWh) * J;
+
+            return pdfSpec * sr + pdfDiff * dr + pdfCc * cr + pdfSpecTrans * trr;
+        } else
+        {
+            Float specTransPdf = 0;
+            Float diffTransPdf = 0;
+            if (transmission > 0) {
+                bool calc = true;
+                // Discard backfacing microfacets
+                if (Dot(wh, wi) * cosTheta_i < 0 || Dot(wh, wo) * cosTheta_o < 0)
+                    calc = false;
+                if (calc) {
+                    Float denom = Sqr(Dot(wi, wh) + Dot(wo, wh) / etap);
+                    Float dwm_dwi = AbsDot(wi, wh) / denom;
+                    Float pdfTrans = ggx.PDF(wo, wh) * dwm_dwi;
+                    specTransPdf = pdfTrans * tsr;
+                }
+            }
+            if (subsurface > 0) {
+                Float pdfDiff = CosineHemispherePDF(AbsCosTheta(wi));
+                diffTransPdf = pdfDiff * dt;
+            }
+            return specTransPdf + diffTransPdf;
+        }
+    }
+
+    PBRT_CPU_GPU
+    Float PDF(Vector3f wo, Vector3f wi, TransportMode mode,
+              BxDFReflTransFlags sampleFlags = BxDFReflTransFlags::All) const {
+        return BRDF_PDF(wo, wi, sampleFlags);
+    }
+
+    PBRT_CPU_GPU
+    static constexpr const char *Name() { return "DisneyBxDF"; }
+
+    std::string ToString() const;
+
+    PBRT_CPU_GPU
+    void Regularize() {}
+
+    PBRT_CPU_GPU
+    BxDFFlags Flags() const {
+        BxDFFlags flags = (BxDFFlags::Reflection | BxDFFlags::Specular |
+                           BxDFFlags::GlossyReflection | BxDFFlags::GlossyTransmission);
+        return flags | (BxDFFlags::DiffuseReflection | BxDFFlags::DiffuseTransmission);
+    }
+
+  private:
+    SampledSpectrum color;
+    Float eta;
+    bool twoSided;
+    bool isSpecular;
+    Float metallic, subsurface, specular, roughness, specularTint, anisotropic, sheen,
+        sheenTint, clearcoat, clearcoatGloss, transmission;
+    Float Lum;
+    TrowbridgeReitzDistribution ggx;
+};
+#endif
+
 // DiffuseBxDF Definition
 class DiffuseBxDF {
   public:

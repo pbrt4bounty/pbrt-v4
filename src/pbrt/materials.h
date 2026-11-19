@@ -475,6 +475,95 @@ class DiffuseMaterial {
     SpectrumTexture reflectance;
 };
 
+#if defined(PBRT_WITH_DISNEY)
+// DisneyMaterial Definition
+class DisneyMaterial {
+  public:
+    // DisneyMaterial Type Definitions
+    using BxDF = DisneyBxDF;
+    using BSSRDF = void;
+
+    // DisneyMaterial Public Methods
+    static const char *Name() { return "DisneyMaterial"; }
+
+    PBRT_CPU_GPU
+    FloatTexture GetDisplacement() const { return displacement; }
+    PBRT_CPU_GPU
+    const Image *GetNormalMap() const { return normalMap; }
+
+    static DisneyMaterial *Create(const TextureParameterDictionary &parameters,
+                                  Image *normalMap, const FileLoc *loc, Allocator alloc);
+
+    template <typename TextureEvaluator>
+    PBRT_CPU_GPU void GetBSSRDF(TextureEvaluator texEval, MaterialEvalContext ctx,
+                                SampledWavelengths &lambda, void *) const {}
+
+    PBRT_CPU_GPU static constexpr bool HasSubsurfaceScattering() { return false; }
+
+    std::string ToString() const;
+
+    DisneyMaterial(SpectrumTexture color, FloatTexture metallic, Float eta,
+                   FloatTexture roughness, Float specularTint, Float anisotropic,
+                   Float sheen, Float sheenTint, Float clearcoat, Float clearcoatGloss,
+                   Float specular, Float subsurface, Float transmission, bool isSpecular,
+                   FloatTexture displacement, Image *normalMap)
+        : normalMap(normalMap),
+          displacement(displacement),
+          color(color),
+          metallic(metallic),
+          eta(eta),
+          roughness(roughness),
+          specularTint(specularTint),
+          anisotropic(anisotropic),
+          sheen(sheen),
+          sheenTint(sheenTint),
+          clearcoat(clearcoat),
+          clearcoatGloss(clearcoatGloss),
+          specular(specular),
+          subsurface(subsurface),
+          transmission(transmission),
+          isSpecular(isSpecular) {}
+
+    template <typename TextureEvaluator>
+    PBRT_CPU_GPU bool CanEvaluateTextures(TextureEvaluator texEval) const {
+        return texEval.CanEvaluate({metallic, roughness}, {color});
+    }
+
+    template <typename TextureEvaluator>
+    PBRT_CPU_GPU DisneyBxDF GetBxDF(TextureEvaluator texEval, MaterialEvalContext ctx,
+                                    SampledWavelengths &lambda) const {
+        SampledSpectrum b_color = Clamp(texEval(color, ctx, lambda), 0, 1);
+
+        Float b_roughness = Clamp(texEval(roughness, ctx), 0.001f, 1.f);
+        Float b_metallic = Clamp(texEval(metallic, ctx), 0.f, 1.f);
+        Float lum = b_color.y(lambda);
+        return DisneyBxDF(b_color, eta, b_roughness, specular, clearcoat, b_metallic,
+                          subsurface, sheen, sheenTint, clearcoatGloss, specularTint,
+                          anisotropic, transmission, lum, isSpecular);
+    }
+
+  private:
+    // DisneyMaterial Private Members
+    Image *normalMap;
+    FloatTexture displacement;
+    // parameters
+    SpectrumTexture color;
+    FloatTexture metallic;
+    Float eta;
+    FloatTexture roughness;
+    Float specularTint;
+    Float anisotropic;
+    Float sheen;
+    Float sheenTint;
+    Float clearcoat;
+    Float clearcoatGloss;
+    Float specular;
+    Float transmission;
+    Float subsurface;
+    bool isSpecular;
+};
+#endif
+
 // ConductorMaterial Definition
 class ConductorMaterial {
   public:
