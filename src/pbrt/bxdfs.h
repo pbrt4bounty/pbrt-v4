@@ -1127,7 +1127,8 @@ class LayeredBxDF {
                             SampledSpectrum fExit = exitInterface.f(-w, wi, mode);
                             if (fExit) {
                                 Float exitPDF = exitInterface.PDF(
-                                    -w, wi, mode, BxDFReflTransFlags::Transmission);
+                                    //-w, wi, mode, BxDFReflTransFlags::Transmission);
+                                    wi, -w, !mode, BxDFReflTransFlags::Transmission); //#551
                                 Float wt = PowerHeuristic(1, ps->pdf, 1, exitPDF);
                                 f += beta * Tr(zp - exitZ, ps->wi) * fExit * wt;
                             }
@@ -1178,7 +1179,8 @@ class LayeredBxDF {
                             Float wt = 1;
                             if (!IsSpecular(nonExitInterface.Flags())) {
                                 Float exitPDF = exitInterface.PDF(
-                                    -w, wi, mode, BxDFReflTransFlags::Transmission);
+                                    wi, -w, !mode, BxDFReflTransFlags::Transmission); //#551
+                                    //-w, wi, mode, BxDFReflTransFlags::Transmission);
                                 wt = PowerHeuristic(1, bs->pdf, 1, exitPDF);
                             }
                             f += beta * Tr(thickness, bs->wi) * fExit * wt;
