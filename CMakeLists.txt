@@ -430,6 +430,7 @@ if (CMAKE_CUDA_COMPILER)
               -P ${CMAKE_CURRENT_SOURCE_DIR}/cmake/bin2c_wrapper.cmake
             VERBATIM
             DEPENDS "${lib_name}" $<TARGET_OBJECTS:${lib_name}>
+              ${CMAKE_CURRENT_SOURCE_DIR}/cmake/bin2c_wrapper.cmake
             COMMENT "Embedding PTX generated from ${cuda_file}"
           )
           set (${output_var} ${embedded_file})
@@ -1184,6 +1185,7 @@ set (PBRT_TEST_SOURCE
   src/pbrt/shapes_test.cpp
 
   src/pbrt/cpu/integrators_test.cpp
+  #src/pbrt/wavefront/workitems_test.cpp
 
   src/pbrt/util/args_test.cpp
   src/pbrt/util/buffercache_test.cpp
