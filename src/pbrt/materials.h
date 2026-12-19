@@ -536,6 +536,9 @@ class DisneyMaterial {
 
         Float b_roughness = Clamp(texEval(roughness, ctx), 0.001f, 1.f);
         Float b_metallic = Clamp(texEval(metallic, ctx), 0.f, 1.f);
+        // y() es la luminancia CIE Y del espectro (util/spectrum.cpp), no el
+        // canal verde; la ponderación RGB de ref-1 (CalculateTint de Selas)
+        // solo aplica en un espacio RGB, no a un SampledSpectrum.
         Float lum = b_color.y(lambda);
         return DisneyBxDF(b_color, eta, b_roughness, specular, clearcoat, b_metallic,
                           subsurface, sheen, sheenTint, clearcoatGloss, specularTint,
