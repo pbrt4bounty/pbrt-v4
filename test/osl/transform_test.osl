@@ -1,0 +1,24 @@
+// Test of transform() between "object" and "common" spaces (analysis point 2)
+// NOTE: OSL 1.15.3 has no untransform(); use the 3-arg builtin form:
+//   transform("object", "common", P)    -> get_matrix("object")         [object -> common]
+//   transform("common", "object", P)    -> get_inverse_matrix("object") [common -> object]
+
+#include <stdosl.h>
+
+closure color pbrt_diffuse(normal N) [[ int builtin = 1 ]];
+
+surface transform_test(
+    output color Cout = 0
+) {
+    // P is in "common" (render) space; Pobj is the same point in object space
+    point Pobj = transform("object", "common", P);
+    // Round trip: back to common space must recover the original point
+    point Pback = transform("common", "object", Pobj);
+
+    // Red channel shows the round-trip error (should be ~0);
+    // green/blue show the object-space gradient (proves the mapping).
+    // A transposed or missing transform shifts the gradient and adds red.
+    Ci = pbrt_diffuse(N) * color(length(Pback - P) * 8.0,
+                                 Pobj.x * 0.25 + 0.5,
+                                 Pobj.y * 0.25 + 0.5);
+}

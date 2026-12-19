@@ -1,0 +1,57 @@
+OpenShadingLanguage 1.00
+# Compiled by oslc 1.15.6.0
+# options: -o C:\Users\User\AppData\Local\Temp\tmpapzto6jg.oso -IC:\apps\blender530\5.3\scripts\addons_core\cycles\shader
+surface transform_test
+oparam	color	Cout	0 0 0		%read{2147483647,-1} %write{2147483647,-1}
+global	point	P	%read{0,3} %write{2147483647,-1}
+global	normal	N	%read{2,2} %write{2147483647,-1}
+global	closure color	Ci	%read{2147483647,-1} %write{13,13}
+local	point	Pobj	%read{1,9} %write{0,0}
+local	point	Pback	%read{3,3} %write{1,1}
+const	string	$const1	"object"		%read{0,1} %write{2147483647,-1}
+const	string	$const2	"common"		%read{0,1} %write{2147483647,-1}
+temp	closure color	$tmp1	%read{13,13} %write{2,2}
+const	string	$const3	"pbrt_diffuse"		%read{2,2} %write{2147483647,-1}
+temp	color	$tmp2	%read{13,13} %write{12,12}
+temp	float	$tmp3	%read{5,5} %write{4,4}
+temp	vector	$tmp4	%read{4,4} %write{3,3}
+const	float	$const4	8		%read{5,5} %write{2147483647,-1}
+temp	float	$tmp5	%read{12,12} %write{5,5}
+const	int	$const5	0		%read{6,6} %write{2147483647,-1}
+temp	float	$tmp6	%read{7,7} %write{6,6}
+const	float	$const6	0.25		%read{7,10} %write{2147483647,-1}
+temp	float	$tmp7	%read{8,8} %write{7,7}
+const	float	$const7	0.5		%read{8,11} %write{2147483647,-1}
+temp	float	$tmp8	%read{12,12} %write{8,8}
+const	int	$const8	1		%read{9,9} %write{2147483647,-1}
+temp	float	$tmp9	%read{10,10} %write{9,9}
+temp	float	$tmp10	%read{11,11} %write{10,10}
+temp	float	$tmp11	%read{12,12} %write{11,11}
+code ___main___
+# D:\\REPOS\\allpbrt4\\casa\\pbrt4bounty\\test\\osl\\transform_test.osl:15
+#     // Round trip: back to common space must recover the original point
+	transform	Pobj $const1 $const2 P 	%filename{"D:\\REPOS\\allpbrt4\\casa\\pbrt4bounty\\test\\osl\\transform_test.osl"} %line{15} %argrw{"wrrr"}
+# D:\\REPOS\\allpbrt4\\casa\\pbrt4bounty\\test\\osl\\transform_test.osl:17
+# 
+	transform	Pback $const2 $const1 Pobj 	%line{17} %argrw{"wrrr"}
+# D:\\REPOS\\allpbrt4\\casa\\pbrt4bounty\\test\\osl\\transform_test.osl:22
+#                                  Pobj.x * 0.25 + 0.5,
+	closure		$tmp1 $const3 N 	%line{22} %argrw{"wrr"}
+	sub		$tmp4 Pback P 	%argrw{"wrr"}
+	length		$tmp3 $tmp4 	%argrw{"wr"}
+	mul		$tmp5 $tmp3 $const4 	%argrw{"wrr"}
+# D:\\REPOS\\allpbrt4\\casa\\pbrt4bounty\\test\\osl\\transform_test.osl:23
+#                                  Pobj.y * 0.25 + 0.5);
+	compref		$tmp6 Pobj $const5 	%line{23} %argrw{"wrr"}
+	mul		$tmp7 $tmp6 $const6 	%argrw{"wrr"}
+	add		$tmp8 $tmp7 $const7 	%argrw{"wrr"}
+# D:\\REPOS\\allpbrt4\\casa\\pbrt4bounty\\test\\osl\\transform_test.osl:24
+# }
+	compref		$tmp9 Pobj $const8 	%line{24} %argrw{"wrr"}
+	mul		$tmp10 $tmp9 $const6 	%argrw{"wrr"}
+	add		$tmp11 $tmp10 $const7 	%argrw{"wrr"}
+# D:\\REPOS\\allpbrt4\\casa\\pbrt4bounty\\test\\osl\\transform_test.osl:22
+#                                  Pobj.x * 0.25 + 0.5,
+	color		$tmp2 $tmp5 $tmp8 $tmp11 	%line{22} %argrw{"wrrr"}
+	mul		Ci $tmp1 $tmp2 	%argrw{"wrr"}
+	end

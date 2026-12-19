@@ -1,0 +1,41 @@
+# Test of the pbrt_transparent closure (analysis point 1)
+# Compile the shader first:
+#   3rdParty\vc22\osl\bin\oslc.exe -o transparent_test.oso transparent_test.osl
+# and make sure the .oso is on the OSL search path (OSL_SHADER_PATH or cwd)
+
+LookAt 0 0 6
+       0 0 0
+       0 1 0
+
+Camera "perspective" "float fov" [40]
+
+Sampler "halton" "integer pixelsamples" [64]
+Integrator "path"
+Film "rgb" "string filename" ["osl_transparent.png"]
+    "integer xresolution" [800] "integer yresolution" [800]
+
+WorldBegin
+
+LightSource "distant" "point3 from" [0 5 -5] "point3 to" [0 0 0]
+    "rgb L" [5 5 5]
+
+# Transparent sphere in front: light must pass through it.
+# If the closure is dropped or mis-sampled, this sphere renders
+# black and hides the diffuse sphere behind it.
+Material "osl"
+    "string filename" "transparent_test"
+    "float weight" [1.0]
+
+Shape "sphere" "float radius" [1]
+
+# Diffuse reference behind: should be visible through the sphere
+AttributeBegin
+    Translate 0 0 -3
+    Shape "sphere" "float radius" [0.6]
+AttributeEnd
+
+# Control sphere outside: visible regardless (lighting sanity check)
+AttributeBegin
+    Translate 1.8 0 0
+    Shape "sphere" "float radius" [0.4]
+AttributeEnd

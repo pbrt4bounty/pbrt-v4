@@ -1,0 +1,31 @@
+// Test material for OSLBxDF spectral mixture weighting (PDF/Sample_f).
+//
+// A colored diffuse closure mixed with a white glossy closure. The two
+// weighting schemes disagree here on purpose:
+//   diffuse_color (0.8, 0.05, 0.05): MaxComponentValue = 0.80, Average = 0.30
+//   coat_color    (1, 1, 1):         MaxComponentValue = 1.00, Average = 1.00
+// With the old MaxComponentValue selection, p(diffuse) ~ 0.44; with the new
+// Average (spectral energy) selection, p(diffuse) ~ 0.23. Both are unbiased;
+// this scene is meant to compare variance/time between the two builds and to
+// confirm the colored diffuse still renders with its color.
+
+// Define the necessary closures
+closure color pbrt_diffuse(normal N) [[ int builtin = 1 ]];
+closure color pbrt_microfacet(normal N, vector U, float xalpha, float yalpha, float eta, int refract) [[ int builtin = 1 ]];
+
+surface spectral_mix(
+    color diffuse_color = color(0.8, 0.05, 0.05),
+    color coat_color = color(1),
+    float roughness = 0.2,
+    output color Cout = 0
+) {
+    // Calculate a tangent vector for the microfacet closure
+    vector U = length(dPdu) > 0.0001 ? normalize(dPdu) : vector(1, 0, 0);
+
+    // Colored diffuse and white glossy closures
+    closure color diffuse_comp = diffuse_color * pbrt_diffuse(N);
+    closure color coat_comp = coat_color * pbrt_microfacet(N, U, roughness, roughness, 1.5, 0);
+
+    // Constant mixture weights (deterministic test, no Fresnel dependence)
+    Ci = 0.5 * diffuse_comp + 0.5 * coat_comp;
+}

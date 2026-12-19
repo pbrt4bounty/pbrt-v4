@@ -1,0 +1,15 @@
+OpenShadingLanguage 1.00
+# Compiled by oslc 1.15.6.0
+# options: -o C:\Users\User\AppData\Local\Temp\tmpfj7kx_3c.oso -IC:\apps\blender530\5.3\scripts\addons_core\cycles\shader
+surface transparent_test
+param	float	weight	1		%read{1,1} %write{2147483647,-1}
+oparam	color	Cout	0 0 0		%read{2147483647,-1} %write{2147483647,-1}
+global	closure color	Ci	%read{2147483647,-1} %write{1,1}
+temp	closure color	$tmp1	%read{1,1} %write{0,0}
+const	string	$const1	"pbrt_transparent"		%read{0,0} %write{2147483647,-1}
+code ___main___
+# D:\\REPOS\\allpbrt4\\casa\\pbrt4bounty\\test\\osl\\transparent_test.osl:13
+# }
+	closure		$tmp1 $const1 	%filename{"D:\\REPOS\\allpbrt4\\casa\\pbrt4bounty\\test\\osl\\transparent_test.osl"} %line{13} %argrw{"wr"}
+	mul		Ci $tmp1 weight 	%argrw{"wrr"}
+	end

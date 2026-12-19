@@ -1,0 +1,25 @@
+// Test material for the pbrt_conductor closure (exposed k parameter).
+//
+// pbrt_microfacet hardcodes k = 1 for metals; this closure lets a shader
+// control the conductor extinction coefficient. The test scene renders one
+// sphere per k value (0.1, 0.5, 1, 2, 5) with the same roughness/eta/tint:
+// higher k gives brighter, more contrasty metal reflections; the k = 1
+// sphere matches the old pbrt_microfacet metal path and acts as reference.
+
+// Define the necessary closure
+closure color pbrt_conductor(normal N, vector U, float xalpha, float yalpha, float eta, float k) [[ int builtin = 1 ]];
+
+surface conductor_test(
+    color tint = color(1),
+    float roughness = 0.2,
+    float eta = 1.5,
+    float k = 1.0,
+    output color Cout = 0
+) {
+    // Calculate a tangent vector for the microfacet closure
+    vector U = length(dPdu) > 0.0001 ? normalize(dPdu) : vector(1, 0, 0);
+
+    // Conductor closure with user-provided eta and k
+    closure color metal = tint * pbrt_conductor(N, U, roughness, roughness, eta, k);
+    Ci = metal;
+}

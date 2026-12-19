@@ -1,0 +1,69 @@
+LookAt 0 0 -14   # Camera position
+       0 0 0     # Looking at origin
+       0 1 0     # Up vector
+
+Camera "perspective" "float fov" [45]
+
+Sampler "halton" "integer pixelsamples" [64]
+Integrator "path"
+Film "rgb" "string filename" ["osl_conductor_k.png"]
+    "integer xresolution" [1200] "integer yresolution" [480]
+
+WorldBegin
+
+# A simple white light
+LightSource "distant" "point3 from" [0 8 -6] "point3 to" [0 0 0]
+    "rgb L" [5 5 5]
+
+# One sphere per k value (0.1, 0.5, 1, 2, 5), same roughness/eta/tint.
+# The k = 1 sphere matches the old pbrt_microfacet metal path (reference).
+
+AttributeBegin
+    Translate -4 0 0
+    Material "osl"
+        "string filename" "conductor_test"
+        "float roughness" [0.2]
+        "float eta" [1.5]
+        "float k" [0.1]
+    Shape "sphere" "float radius" [0.7]
+AttributeEnd
+
+AttributeBegin
+    Translate -2 0 0
+    Material "osl"
+        "string filename" "conductor_test"
+        "float roughness" [0.2]
+        "float eta" [1.5]
+        "float k" [0.5]
+    Shape "sphere" "float radius" [0.7]
+AttributeEnd
+
+AttributeBegin
+    Translate 0 0 0
+    Material "osl"
+        "string filename" "conductor_test"
+        "float roughness" [0.2]
+        "float eta" [1.5]
+        "float k" [1.0]
+    Shape "sphere" "float radius" [0.7]
+AttributeEnd
+
+AttributeBegin
+    Translate 2 0 0
+    Material "osl"
+        "string filename" "conductor_test"
+        "float roughness" [0.2]
+        "float eta" [1.5]
+        "float k" [2.0]
+    Shape "sphere" "float radius" [0.7]
+AttributeEnd
+
+AttributeBegin
+    Translate 4 0 0
+    Material "osl"
+        "string filename" "conductor_test"
+        "float roughness" [0.2]
+        "float eta" [1.5]
+        "float k" [5.0]
+    Shape "sphere" "float radius" [0.7]
+AttributeEnd

@@ -1,0 +1,13 @@
+// Test of the pbrt_transparent closure (analysis point 1)
+// Compile: 3rdParty\vc22\osl\bin\oslc.exe -o transparent_test.oso transparent_test.osl
+
+closure color pbrt_transparent() [[ int builtin = 1 ]];
+
+surface transparent_test(
+    float weight = 1.0,
+    output color Cout = 0
+) {
+    // Pure transmission: all light passes through the surface.
+    // Ci is already available globally, just write to it
+    Ci = weight * pbrt_transparent();
+}

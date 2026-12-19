@@ -1,0 +1,33 @@
+# Test of transform("object")/untransform() (analysis point 2)
+# Compile the shader first:
+#   3rdParty\vc22\osl\bin\oslc.exe -o transform_test.oso transform_test.osl
+# and make sure the .oso is on the OSL search path (OSL_SHADER_PATH or cwd)
+
+LookAt 0 0 6
+       0 0 0
+       0 1 0
+
+Camera "perspective" "float fov" [40]
+
+Sampler "halton" "integer pixelsamples" [64]
+Integrator "path"
+Film "rgb" "string filename" ["osl_transform.png"]
+    "integer xresolution" [800] "integer yresolution" [800]
+
+WorldBegin
+
+LightSource "distant" "point3 from" [0 5 -5] "point3 to" [0 0 0]
+    "rgb L" [5 5 5]
+
+# Sphere with a non-trivial transform (translate + rotate). The shader
+# colors by object-space position:
+#   - red channel  = round-trip error |untransform(transform(P)) - P|, ~0 if correct
+#   - green/blue   = object-space gradient, proves the mapping direction
+# A transposed or missing transform shifts the gradient and adds red.
+AttributeBegin
+    Translate 1 0 0
+    Rotate 45 0 1 0
+    Material "osl"
+        "string filename" "transform_test"
+    Shape "sphere" "float radius" [1]
+AttributeEnd
