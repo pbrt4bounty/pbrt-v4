@@ -693,6 +693,16 @@ SampledSpectrum PathIntegrator::Li(RayDifferential ray, SampledWavelengths &lamb
             continue;
         }
 
+#if defined(PBRT_WITH_OSL)
+        // Add emission from the surface's OSL closures
+        if (bsdf.Flags() & BxDFFlags::Emission) {
+            SampledSpectrum Le = bsdf.e(-ray.d);
+            if (Le) {
+                L += beta * Le;
+            }
+        }
+#endif
+
         // Initialize _visibleSurf_ at first intersection
         if (depth == 0 && visibleSurf) {
             // Estimate BSDF's albedo
@@ -1128,6 +1138,16 @@ SampledSpectrum VolPathIntegrator::Li(RayDifferential ray, SampledWavelengths &l
             isect.SkipIntersection(&ray, si->tHit);
             continue;
         }
+
+#if defined(PBRT_WITH_OSL)
+        // Add emission from the surface's OSL closures
+        if (bsdf.Flags() & BxDFFlags::Emission) {
+            SampledSpectrum Le = bsdf.e(-ray.d);
+            if (Le) {
+                L += beta * Le;
+            }
+        }
+#endif
 
         // Initialize _visibleSurf_ at first intersection
         if (depth == 0 && visibleSurf) {

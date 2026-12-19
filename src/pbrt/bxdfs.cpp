@@ -51,6 +51,10 @@ std::string ToString(BxDFFlags flags) {
         s += "Glossy,";
     if (flags & BxDFFlags::Specular)
         s += "Specular,";
+#if defined(PBRT_WITH_OSL)
+    if (flags & BxDFFlags::Emission)
+        s += "Emission,";
+#endif
     return s;
 }
 

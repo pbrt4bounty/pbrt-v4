@@ -52,6 +52,9 @@ enum BxDFFlags {
     Diffuse = 1 << 2,
     Glossy = 1 << 3,
     Specular = 1 << 4,
+#if defined(PBRT_WITH_OSL)
+    Emission = 1 << 5,
+#endif
     // Composite _BxDFFlags_ definitions
     DiffuseReflection = Diffuse | Reflection,
     DiffuseTransmission = Diffuse | Transmission,
@@ -103,6 +106,11 @@ PBRT_CPU_GPU inline bool IsSpecular(BxDFFlags f) {
 PBRT_CPU_GPU inline bool IsNonSpecular(BxDFFlags f) {
     return f & (BxDFFlags::Diffuse | BxDFFlags::Glossy);
 }
+#if defined(PBRT_WITH_OSL)
+PBRT_CPU_GPU inline bool IsEmissive(BxDFFlags f) {
+    return f & BxDFFlags::Emission;
+}
+#endif
 
 std::string ToString(BxDFFlags flags);
 

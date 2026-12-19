@@ -850,6 +850,13 @@ OSLBxDF OSLMaterial::GetBxDF(TextureEvaluator texEval, MaterialEvalContext ctx,
                 oslBxDF.AddTransparent(weight);
                 break;
             }
+            case CLOSURE_ID_EMISSION: {
+                // Emission: the weight spectrum is the emitted radiance.
+                // OSLBxDF reports it via Flags()/e() and the integrator adds
+                // it to the path radiance.
+                oslBxDF.AddEmission(weight);
+                break;
+            }
             }
         }
     }

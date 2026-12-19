@@ -1253,7 +1253,7 @@ class NormalizedFresnelBxDF {
 // OSLBxDF Definition
 class OSLBxDF {
 public:
-    enum Type { DIFFUSE, DIELECTRIC, CONDUCTOR, TRANSPARENT };
+    enum Type { DIFFUSE, DIELECTRIC, CONDUCTOR, TRANSPARENT, EMISSION };
 
     // Holds the physics engines inline to prevent heap allocations
     struct Component {
@@ -1320,6 +1320,15 @@ public:
         }
     }
 
+    PBRT_CPU_GPU
+    void AddEmission(const SampledSpectrum& weight) {
+        if (numClosures < MaxClosures) {
+            closures[numClosures].type = EMISSION;
+            closures[numClosures].weight = weight;
+            numClosures++;
+        }
+    }
+
     // --- Core PBRT Interface Methods ---
     PBRT_CPU_GPU
     BxDFFlags Flags() const {
@@ -1329,8 +1338,22 @@ public:
             else if (closures[i].type == DIELECTRIC) flags |= closures[i].dielectric.Flags();
             else if (closures[i].type == CONDUCTOR) flags |= closures[i].conductor.Flags();
             else if (closures[i].type == TRANSPARENT) flags |= closures[i].transparent.Flags();
+            else if (closures[i].type == EMISSION && closures[i].weight.Average() > 0.f)
+                flags |= BxDFFlags::Emission;
         }
         return flags;
+    }
+
+    // Emitted radiance from emission closures. Direction-independent: the
+    // weight spectrum is the emitted radiance, summed over components.
+    PBRT_CPU_GPU
+    SampledSpectrum e(Vector3f wo) const {
+        SampledSpectrum result(0.f);
+        for (int i = 0; i < numClosures; ++i) {
+            if (closures[i].type == EMISSION)
+                result += closures[i].weight;
+        }
+        return result;
     }
 
     PBRT_CPU_GPU
@@ -1368,7 +1391,10 @@ public:
             // instead of its peak, so colored closures are selected in
             // proportion to their energy across wavelengths.
             // p[i] = closures[i].weight.MaxComponentValue(); // deactivated
-            p[i] = closures[i].weight.Average();
+            // Emission closures radiate instead of scattering: keep them out
+            // of the mixture so they don't dilute direction sampling.
+            p[i] = (closures[i].type == EMISSION) ? 0.f
+                                                  : closures[i].weight.Average();
             sumWeights += p[i];
         }
         if (sumWeights == 0.f) return 0.f;
@@ -1395,7 +1421,9 @@ public:
         for (int i = 0; i < numClosures; ++i) {
             // Same spectral mixture weights as PDF().
             // p[i] = closures[i].weight.MaxComponentValue(); // deactivated
-            p[i] = closures[i].weight.Average();
+            // Emission closures contribute radiance, not directions.
+            p[i] = (closures[i].type == EMISSION) ? 0.f
+                                                  : closures[i].weight.Average();
             sumWeights += p[i];
         }
         if (sumWeights == 0.f) return {};

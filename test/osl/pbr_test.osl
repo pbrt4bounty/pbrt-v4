@@ -2,6 +2,7 @@
 closure color pbrt_diffuse(normal N) [[ int builtin = 1 ]];
 closure color pbrt_microfacet(normal N, vector U, float xalpha, float yalpha, float eta, int refract) [[ int builtin = 1 ]];
 closure color pbrt_conductor(normal N, vector U, float xalpha, float yalpha, float eta, float k) [[ int builtin = 1 ]];
+closure color pbrt_emission() [[ int builtin = 1 ]];
 
 // Parameterized PBR surface covering metal, opaque dielectric and glass,
 // with optional anisotropy and a user-controlled conductor extinction.
@@ -13,6 +14,8 @@ surface pbr_test(
     float k = 1.0,
     float anisotropy = 0.0,
     float transmission = 0.0,
+    color emission_color = color(0),
+    float emission_weight = 0.0,
     output color Cout = 0
 ) {
     // Tangent vector for the microfacet / conductor closures
@@ -31,8 +34,12 @@ surface pbr_test(
     closure color diffuse_comp = base_color * pbrt_diffuse(N);
     // Metal: conductor reflection with user-controlled extinction k
     closure color metal_comp = base_color * pbrt_conductor(N, U, ax, ay, eta, k);
-    // Dielectric glossy reflection (rough mirror coat, Fresnel-weighted below)
-    closure color refl_comp = color(1) * pbrt_microfacet(N, U, ax, ay, eta, 0);
+    // Dielectric glossy reflection (rough mirror coat, Fresnel-weighted below).
+    // Physically the specular reflection of a dielectric is achromatic, but a
+    // slight tint toward base_color gives the surface a less sterile look.
+    // The mix keeps each channel within [0, 1].
+    closure color refl_comp = (color(0.85) + 0.15 * base_color)
+                            * pbrt_microfacet(N, U, ax, ay, eta, 0);
     // Glass / transmissive: dielectric interface (Fresnel reflection + transmission)
     closure color glass_comp = base_color * pbrt_microfacet(N, U, ax, ay, eta, 1);
 
@@ -47,4 +54,9 @@ surface pbr_test(
         // Opaque dielectric: diffuse base + Fresnel-weighted glossy reflection
         Ci = ((1.0 - Fr) * diffuse_comp) + (Fr * refl_comp);
     }
+
+    // Optional emission on top of the scattering closure. Keep
+    // emission_weight * emission_color within [0, 1] per channel:
+    // GetBxDF clamps the emitted weight spectrum components.
+    Ci += emission_weight * emission_color * pbrt_emission();
 }

@@ -53,6 +53,17 @@ class BSDF {
         return specificBxDF->f(wo, wi, mode);
     }
 
+#if defined(PBRT_WITH_OSL)
+    // Emitted radiance of the shading point, if the BSDF is an OSLBxDF
+    // carrying emission closures. Direction-independent.
+    PBRT_CPU_GPU
+    SampledSpectrum e(Vector3f woRender) const {
+        const OSLBxDF *oslBxDF = bxdf.CastOrNullptr<OSLBxDF>();
+        return oslBxDF ? oslBxDF->e(RenderToLocal(woRender))
+                       : SampledSpectrum(0.f);
+    }
+#endif
+
     PBRT_CPU_GPU
     pstd::optional<BSDFSample> Sample_f(
         Vector3f woRender, Float u, Point2f u2,
