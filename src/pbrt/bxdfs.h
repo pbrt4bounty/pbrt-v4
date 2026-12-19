@@ -276,6 +276,55 @@ class ThinDielectricBxDF {
     Float eta;
 };
 
+#if defined(PBRT_WITH_OSL)
+
+// TransparentBxDF Definition
+// Delta transmission BSDF for the OSL pbrt_transparent() closure: light passes
+// through the surface unattenuated toward the mirror direction of wo. The color
+// weight is applied externally by OSLBxDF.
+class TransparentBxDF {
+  public:
+    TransparentBxDF() = default;
+
+    PBRT_CPU_GPU
+    SampledSpectrum f(Vector3f wo, Vector3f wi, TransportMode mode) const {
+        // Delta distribution: f() is zero everywhere except along -wo
+        return SampledSpectrum(0.f);
+    }
+
+    PBRT_CPU_GPU
+    pstd::optional<BSDFSample> Sample_f(
+        Vector3f wo, Float uc, Point2f u, TransportMode mode,
+        BxDFReflTransFlags sampleFlags = BxDFReflTransFlags::All) const {
+        // Transparent doesn't reflect; it only transmits toward -wo
+        if (!(sampleFlags & BxDFReflTransFlags::Transmission))
+            return {};
+        Vector3f wi = -wo;
+        SampledSpectrum ft(1.f / AbsCosTheta(wi));
+        return BSDFSample(ft, wi, 1.f, BxDFFlags::SpecularTransmission);
+    }
+
+    PBRT_CPU_GPU
+    Float PDF(Vector3f wo, Vector3f wi, TransportMode mode,
+              BxDFReflTransFlags sampleFlags = BxDFReflTransFlags::All) const {
+        // Deterministic direction: only the mirror of wo has non-zero pdf
+        return Dot(wo, wi) < 0.f ? 1.f : 0.f;
+    }
+
+    PBRT_CPU_GPU
+    static constexpr const char *Name() { return "TransparentBxDF"; }
+
+    std::string ToString() const { return "[ TransparentBxDF ]"; }
+
+    PBRT_CPU_GPU
+    void Regularize() {}
+
+    PBRT_CPU_GPU
+    BxDFFlags Flags() const { return BxDFFlags::SpecularTransmission; }
+};
+
+#endif  // PBRT_WITH_OSL
+
 #if defined(PBRT_WITH_UNDERWATER)
 
 // TODO-UNDER_WATER: Properly implement the Snell Window.
@@ -1204,7 +1253,7 @@ class NormalizedFresnelBxDF {
 // OSLBxDF Definition
 class OSLBxDF {
 public:
-    enum Type { DIFFUSE, DIELECTRIC, CONDUCTOR };
+    enum Type { DIFFUSE, DIELECTRIC, CONDUCTOR, TRANSPARENT };
 
     // Holds the physics engines inline to prevent heap allocations
     struct Component {
@@ -1213,6 +1262,7 @@ public:
         DiffuseBxDF diffuse;
         DielectricBxDF dielectric;
         ConductorBxDF conductor;
+        TransparentBxDF transparent;
         
         PBRT_CPU_GPU
         Component() : type(DIFFUSE), weight(0.f), diffuse(SampledSpectrum(0.f)), 
@@ -1261,6 +1311,15 @@ public:
         }
     }
 
+    PBRT_CPU_GPU
+    void AddTransparent(const SampledSpectrum& weight) {
+        if (numClosures < MaxClosures) {
+            closures[numClosures].type = TRANSPARENT;
+            closures[numClosures].weight = weight;
+            numClosures++;
+        }
+    }
+
     // --- Core PBRT Interface Methods ---
     PBRT_CPU_GPU
     BxDFFlags Flags() const {
@@ -1269,6 +1328,7 @@ public:
             if (closures[i].type == DIFFUSE) flags |= closures[i].diffuse.Flags();
             else if (closures[i].type == DIELECTRIC) flags |= closures[i].dielectric.Flags();
             else if (closures[i].type == CONDUCTOR) flags |= closures[i].conductor.Flags();
+            else if (closures[i].type == TRANSPARENT) flags |= closures[i].transparent.Flags();
         }
         return flags;
     }
@@ -1279,6 +1339,7 @@ public:
             if (closures[i].type == DIFFUSE) closures[i].diffuse.Regularize();
             else if (closures[i].type == DIELECTRIC) closures[i].dielectric.Regularize();
             else if (closures[i].type == CONDUCTOR) closures[i].conductor.Regularize();
+            else if (closures[i].type == TRANSPARENT) closures[i].transparent.Regularize();
         }
     }
 
@@ -1290,6 +1351,7 @@ public:
             if (closures[i].type == DIFFUSE) val = closures[i].diffuse.f(wo, wi, mode);
             else if (closures[i].type == DIELECTRIC) val = closures[i].dielectric.f(wo, wi, mode);
             else if (closures[i].type == CONDUCTOR) val = closures[i].conductor.f(wo, wi, mode);
+            else if (closures[i].type == TRANSPARENT) val = closures[i].transparent.f(wo, wi, mode);
             if (IsNaN(val.MaxComponentValue())) continue;
             result += closures[i].weight * val;
         }
@@ -1302,7 +1364,11 @@ public:
         Float sumWeights = 0.f;
         Float p[MaxClosures];
         for (int i = 0; i < numClosures; ++i) {
-            p[i] = closures[i].weight.MaxComponentValue();
+            // Spectral mixture weight: energy (average) of the weight spectrum
+            // instead of its peak, so colored closures are selected in
+            // proportion to their energy across wavelengths.
+            // p[i] = closures[i].weight.MaxComponentValue(); // deactivated
+            p[i] = closures[i].weight.Average();
             sumWeights += p[i];
         }
         if (sumWeights == 0.f) return 0.f;
@@ -1313,6 +1379,7 @@ public:
             if (closures[i].type == DIFFUSE) val = closures[i].diffuse.PDF(wo, wi, mode, sampleFlags);
             else if (closures[i].type == DIELECTRIC) val = closures[i].dielectric.PDF(wo, wi, mode, sampleFlags);
             else if (closures[i].type == CONDUCTOR) val = closures[i].conductor.PDF(wo, wi, mode, sampleFlags);
+            else if (closures[i].type == TRANSPARENT) val = closures[i].transparent.PDF(wo, wi, mode, sampleFlags);
             pdf += (p[i] / sumWeights) * val;
         }
         return pdf;
@@ -1326,7 +1393,9 @@ public:
         Float sumWeights = 0.f;
         Float p[MaxClosures];
         for (int i = 0; i < numClosures; ++i) {
-            p[i] = closures[i].weight.MaxComponentValue();
+            // Same spectral mixture weights as PDF().
+            // p[i] = closures[i].weight.MaxComponentValue(); // deactivated
+            p[i] = closures[i].weight.Average();
             sumWeights += p[i];
         }
         if (sumWeights == 0.f) return {};
@@ -1354,6 +1423,7 @@ public:
         if (closures[comp].type == DIFFUSE) bs = closures[comp].diffuse.Sample_f(wo, u, u2, mode, sampleFlags);
         else if (closures[comp].type == DIELECTRIC) bs = closures[comp].dielectric.Sample_f(wo, u, u2, mode, sampleFlags);
         else if (closures[comp].type == CONDUCTOR) bs = closures[comp].conductor.Sample_f(wo, u, u2, mode, sampleFlags);
+        else if (closures[comp].type == TRANSPARENT) bs = closures[comp].transparent.Sample_f(wo, u, u2, mode, sampleFlags);
 
         if (!bs || !bs->f || bs->pdf == 0.f) return {};
         if (IsNaN(bs->pdf) || bs->pdf <= 0.f)

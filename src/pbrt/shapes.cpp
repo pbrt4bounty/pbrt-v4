@@ -727,6 +727,11 @@ bool Curve::RecursiveIntersect(const Ray &ray, Float tMax, pstd::span<const Poin
             SurfaceInteraction intr(pi, {u, v}, -ray.d, dpdu, dpdv, Normal3f(),
                                     Normal3f(), ray.time, flipNormal);
             intr = (*common->renderFromObject)(intr);
+#if defined(PBRT_WITH_OSL)
+            // Carry the shape transforms to OSL shaders via the material context
+            intr.renderFromObject = common->renderFromObject;
+            intr.objectFromRender = common->objectFromRender;
+#endif
 
             *si = ShapeIntersection{intr, tHit};
         }

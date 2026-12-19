@@ -275,9 +275,15 @@ class Sphere {
         // Return _SurfaceInteraction_ for quadric intersection
         bool flipNormal = reverseOrientation ^ transformSwapsHandedness;
         Vector3f woObject = (*objectFromRender)(wo);
-        return (*renderFromObject)(SurfaceInteraction(Point3fi(pHit, pError),
+        SurfaceInteraction intr = (*renderFromObject)(SurfaceInteraction(Point3fi(pHit, pError),
                                                       Point2f(u, v), woObject, dpdu, dpdv,
                                                       dndu, dndv, time, flipNormal));
+#if defined(PBRT_WITH_OSL)
+        // Carry the shape transforms to OSL shaders via the material context
+        intr.renderFromObject = renderFromObject;
+        intr.objectFromRender = objectFromRender;
+#endif
+        return intr;
     }
 
     PBRT_CPU_GPU
@@ -495,9 +501,15 @@ class Disk {
         // Return _SurfaceInteraction_ for quadric intersection
         bool flipNormal = reverseOrientation ^ transformSwapsHandedness;
         Vector3f woObject = (*objectFromRender)(wo);
-        return (*renderFromObject)(SurfaceInteraction(Point3fi(pHit, pError),
+        SurfaceInteraction intr = (*renderFromObject)(SurfaceInteraction(Point3fi(pHit, pError),
                                                       Point2f(u, v), woObject, dpdu, dpdv,
                                                       dndu, dndv, time, flipNormal));
+#if defined(PBRT_WITH_OSL)
+        // Carry the shape transforms to OSL shaders via the material context
+        intr.renderFromObject = renderFromObject;
+        intr.objectFromRender = objectFromRender;
+#endif
+        return intr;
     }
 
     PBRT_CPU_GPU
@@ -726,9 +738,15 @@ class Cylinder {
         // Return _SurfaceInteraction_ for quadric intersection
         bool flipNormal = reverseOrientation ^ transformSwapsHandedness;
         Vector3f woObject = (*objectFromRender)(wo);
-        return (*renderFromObject)(SurfaceInteraction(Point3fi(pHit, pError),
+        SurfaceInteraction intr = (*renderFromObject)(SurfaceInteraction(Point3fi(pHit, pError),
                                                       Point2f(u, v), woObject, dpdu, dpdv,
                                                       dndu, dndv, time, flipNormal));
+#if defined(PBRT_WITH_OSL)
+        // Carry the shape transforms to OSL shaders via the material context
+        intr.renderFromObject = renderFromObject;
+        intr.objectFromRender = objectFromRender;
+#endif
+        return intr;
     }
 
     PBRT_CPU_GPU

@@ -17,6 +17,9 @@
 #include <pbrt/util/spectrum.h>
 #include <pbrt/util/taggedptr.h>
 #include <pbrt/util/vecmath.h>
+#if defined(PBRT_WITH_OSL)
+#include <pbrt/util/transform.h>
+#endif
 
 #include <limits>
 
@@ -261,6 +264,11 @@ class SurfaceInteraction : public Interaction {
     Light areaLight;
     Vector3f dpdx, dpdy;
     Float dudx = 0, dvdx = 0, dudy = 0, dvdy = 0;
+#if defined(PBRT_WITH_OSL)
+    // Object-space transforms, carried from shape intersections to OSL shaders
+    const Transform *renderFromObject = nullptr;
+    const Transform *objectFromRender = nullptr;
+#endif
 };
 
 }  // namespace pbrt

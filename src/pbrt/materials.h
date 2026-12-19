@@ -30,12 +30,22 @@ struct MaterialEvalContext : public TextureEvalContext {
     MaterialEvalContext() = default;
     PBRT_CPU_GPU
     MaterialEvalContext(const SurfaceInteraction &si)
-        : TextureEvalContext(si), wo(si.wo), ns(si.shading.n), dpdus(si.shading.dpdu) {}
+        : TextureEvalContext(si), wo(si.wo), ns(si.shading.n), dpdus(si.shading.dpdu) {
+#if defined(PBRT_WITH_OSL)
+        // Shape transforms, carried to OSL shaders via PbrtRendererServices
+        renderFromObject = si.renderFromObject;
+        objectFromRender = si.objectFromRender;
+#endif
+    }
     std::string ToString() const;
 
     Vector3f wo;
     Normal3f ns;
     Vector3f dpdus;
+#if defined(PBRT_WITH_OSL)
+    const Transform *renderFromObject = nullptr;
+    const Transform *objectFromRender = nullptr;
+#endif
 };
 
 // NormalBumpEvalContext Definition
