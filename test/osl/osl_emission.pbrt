@@ -1,0 +1,50 @@
+# Test of the pbrt_emission closure (wired up in topic-osl)
+# Compile the shader first:
+#   3rdParty\vc22\osl\bin\oslc.exe -o emission_test.oso emission_test.osl
+# and make sure the .oso is on the OSL search path (OSL_SHADER_PATH or cwd)
+#
+# There is no light source in this scene: every illumination must come
+# from the OSL emission closures. If the wiring is missing, the scene
+# renders black except for the surfaces seen directly.
+
+LookAt 0 0 6
+       0 0 0
+       0 1 0
+
+Camera "perspective" "float fov" [40]
+
+Sampler "halton" "integer pixelsamples" [64]
+Integrator "path"
+Film "rgb" "string filename" ["osl_emission.png"]
+    "integer xresolution" [800] "integer yresolution" [800]
+
+WorldBegin
+
+# Pure emitter: lights the scene by itself. With the wiring missing this
+# sphere renders dark and the other spheres stay black.
+Material "osl"
+    "string filename" "emission_test"
+    "vector3 emission_color" [1.0 0.3 0.1]
+    "float emission_weight" [1.0]
+    "vector3 base_color" [0 0 0]
+
+Shape "sphere" "float radius" [1]
+
+# Diffuse reference behind: should be lit by the emitter (orange tint).
+AttributeBegin
+    Translate 0 0 -3
+    Shape "sphere" "float radius" [0.6]
+AttributeEnd
+
+# Emissive + diffuse control: scattering must still work on an emissive
+# surface (the emitter lights its diffuse base too).
+Material "osl"
+    "string filename" "emission_test"
+    "vector3 emission_color" [0.2 0.6 1.0]
+    "float emission_weight" [1.0]
+    "vector3 base_color" [0.5 0.5 0.5]
+
+AttributeBegin
+    Translate -1.8 0 0
+    Shape "sphere" "float radius" [0.4]
+AttributeEnd

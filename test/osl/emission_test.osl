@@ -1,0 +1,20 @@
+// Test of the pbrt_emission closure (wired up in topic-osl)
+// Compile: 3rdParty\vc22\osl\bin\oslc.exe -o emission_test.oso emission_test.osl
+
+closure color pbrt_diffuse(normal N) [[ int builtin = 1 ]];
+closure color pbrt_emission() [[ int builtin = 1 ]];
+
+surface emission_test(
+    color base_color = color(0.5),
+    color emission_color = color(1),
+    float emission_weight = 1.0,
+    output color Cout = 0
+) {
+    // Emission: the weight spectrum is the emitted radiance. Note that
+    // GetBxDF clamps each weight component to [0, 1], so keep
+    // emission_weight * emission_color within that range.
+    // The diffuse base lets the surface also scatter scene light, which
+    // verifies that emission closures do not break the scattering mixture.
+    Ci = emission_weight * emission_color * pbrt_emission()
+       + base_color * pbrt_diffuse(N);
+}

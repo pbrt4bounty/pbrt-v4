@@ -1,0 +1,95 @@
+LookAt 0 0 -14   # Camera position
+       0 0 0     # Looking at origin
+       0 1 0     # Up vector
+
+Camera "perspective" "float fov" [45]
+
+Sampler "halton" "integer pixelsamples" [64]
+Integrator "path"
+Film "rgb" "string filename" ["pbr_materials.png"]
+    "integer xresolution" [1200] "integer yresolution" [480]
+
+WorldBegin
+
+# A simple white light
+LightSource "distant" "point3 from" [0 8 -6] "point3 to" [0 0 0]
+    "rgb L" [5 5 5]
+
+# Five spheres, one per material type supported by pbr_test.osl:
+# polished metal, brushed (anisotropic) metal, glossy dielectric,
+# matte dielectric and glass (transmissive). All share eta = 1.5.
+
+# Polished gold metal (smooth isotropic conductor)
+AttributeBegin
+    Translate -4 0 0
+    Material "osl"
+        "string filename" "pbr_test"
+        "vector3 base_color" [0.95 0.75 0.35]
+        "float roughness" [0.05]
+        "float metallic" [1.0]
+        "float eta" [1.5]
+        "float k" [1.0]
+        "float anisotropy" [0.0]
+        "float transmission" [0.0]
+    Shape "sphere" "float radius" [0.7]
+AttributeEnd
+
+# Brushed steel (anisotropic conductor, lobe stretched along the tangent)
+AttributeBegin
+    Translate -2 0 0
+    Material "osl"
+        "string filename" "pbr_test"
+        "vector3 base_color" [0.8 0.8 0.83]
+        "float roughness" [0.3]
+        "float metallic" [1.0]
+        "float eta" [1.5]
+        "float k" [1.0]
+        "float anisotropy" [0.8]
+        "float transmission" [0.0]
+    Shape "sphere" "float radius" [0.7]
+AttributeEnd
+
+# Glossy blue dielectric (diffuse base + smooth Fresnel reflection)
+AttributeBegin
+    Translate 0 0 0
+    Material "osl"
+        "string filename" "pbr_test"
+        "vector3 base_color" [0.08 0.25 0.6]
+        "float roughness" [0.05]
+        "float metallic" [0.0]
+        "float eta" [1.5]
+        "float k" [1.0]
+        "float anisotropy" [0.0]
+        "float transmission" [0.0]
+    Shape "sphere" "float radius" [0.7]
+AttributeEnd
+
+# Matte orange dielectric (diffuse base + rough reflection)
+AttributeBegin
+    Translate 2 0 0
+    Material "osl"
+        "string filename" "pbr_test"
+        "vector3 base_color" [0.75 0.35 0.15]
+        "float roughness" [0.6]
+        "float metallic" [0.0]
+        "float eta" [1.5]
+        "float k" [1.0]
+        "float anisotropy" [0.0]
+        "float transmission" [0.0]
+    Shape "sphere" "float radius" [0.7]
+AttributeEnd
+
+# Clear glass (transmissive dielectric interface)
+AttributeBegin
+    Translate 4 0 0
+    Material "osl"
+        "string filename" "pbr_test"
+        "vector3 base_color" [0.95 0.97 0.95]
+        "float roughness" [0.05]
+        "float metallic" [0.0]
+        "float eta" [1.5]
+        "float k" [1.0]
+        "float anisotropy" [0.0]
+        "float transmission" [1.0]
+    Shape "sphere" "float radius" [0.7]
+AttributeEnd
