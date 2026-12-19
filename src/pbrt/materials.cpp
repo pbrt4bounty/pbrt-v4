@@ -222,12 +222,12 @@ DisneyMaterial *DisneyMaterial::Create(const TextureParameterDictionary &paramet
             alloc.new_object<ConstantSpectrum>(0.5f));
     FloatTexture metallic = parameters.GetFloatTexture("metallic", 0.f, alloc);
     Float eta = parameters.GetOneFloat("eta", 1.5f);
-    FloatTexture roughness = parameters.GetFloatTexture("roughness", 0.f, alloc);
+    FloatTexture roughness = parameters.GetFloatTexture("roughness", 0.5f, alloc);
 
     Float specularTint = parameters.GetOneFloat("specularTint", 0.0f);
     Float anisotropic = parameters.GetOneFloat("anisotropic", 0.0f);
     Float sheen = parameters.GetOneFloat("sheen", 0.0f);
-    Float sheenTint = parameters.GetOneFloat("sheenTint", 0.0f);
+    Float sheenTint = parameters.GetOneFloat("sheenTint", 0.5f);
     Float clearcoat = parameters.GetOneFloat("clearcoat", 0.0f);
     Float clearcoatGloss = parameters.GetOneFloat("clearcoatGloss", 1.0f);
 

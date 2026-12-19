@@ -105,6 +105,19 @@ class DisneyBxDF {
     PBRT_CPU_GPU
     Float SchlickF0FromEta(Float eta) const { return Sqr(eta - 1.f) / Sqr(eta + 1.f); }
 
+    // Change 11: separable Smith G2 = G1(wo)*G1(wi), as Disney
+    // defines it (Burley 2015; ref-1 DisneyMicrofacetDistribution::G,
+    // referencias/disney.cpp l.352-355) and as the clearcoat already uses
+    // via SmithGGXVN. pbrt's additive form 1/(1+Lambda(wo)+Lambda(wi)) is
+    // always >= the product (except at normal incidence): ~2% brighter at
+    // 60 degrees and up to ~33% brighter at grazing angles with alpha=0.5.
+    // G does not enter the PDF or the sampling, so Sample_f/BRDF_PDF are
+    // unaffected.
+    PBRT_CPU_GPU
+    Float G_sep(Vector3f wo, Vector3f wi) const {
+        return ggx.G1(wo) * ggx.G1(wi);
+    }
+
     PBRT_CPU_GPU
     Vector2f aniso_to_axay() const {
         Float r2 = Sqr(roughness);
@@ -128,10 +141,10 @@ class DisneyBxDF {
         return eta_m;
     }
 
-    // Índice de refracción relativo para el medio-vector
-    // wh = Normalize(wi * etap + wo): eta_m si wo está en el hemisferio
-    // superior, 1/eta_m si está en el inferior. Fuente única de la regla,
-    // compartida por BRDF_F, BRDF_PDF y el check backfacing de Sample_f.
+    // Relative index of refraction for the half-vector
+    // wh = Normalize(wi * etap + wo): eta_m if wo is in the upper hemisphere,
+    // 1/eta_m if it is in the lower one. Single source of this rule, shared
+    // by BRDF_F, BRDF_PDF and the backfacing check in Sample_f.
     PBRT_CPU_GPU
     Float etapFromWo(Vector3f wo, Float eta_m) const {
         return CosTheta(wo) > 0.f ? eta_m : 1.f / eta_m;
@@ -206,29 +219,47 @@ class DisneyBxDF {
         return color * InvPi * Fd * (1.0f - metallic)*(1.f-subsurface);
     }
 
+    // Change 10: retroreflective lobe adapted from ref-1
+    // (referencias/disney.cpp, DisneyRetro::f l.181-193; Burley 2015 eq (4)).
+    // In ref-1 it is a standalone BxDF with the same weight as the diffuse
+    // one and the same PDF (cosine, since it is BSDF_DIFFUSE), so here it is
+    // added to the diffuse lobe's f in BRDF_F without touching ComputeWeights,
+    // Sample_f or BRDF_PDF. Weight identical to diffuse/sheen:
+    // (1-metallic)*(1-subsurface).
+    PBRT_CPU_GPU
+    SampledSpectrum DisneyRetroF(Vector3f wo, Vector3f wi, Vector3f wh) const {
+        Float rc = std::max<Float>(0.001f, roughness);
+        Float Fo = SchlickFresnel(AbsCosTheta(wo)),
+              Fi = SchlickFresnel(AbsCosTheta(wi));
+        Float c2 = Dot(wi, wh);
+        // Rr = 2*roughness*cos²(θd)
+        Float Rr = 2.f * rc * c2 * c2;
+        return color * InvPi * Rr * (Fo + Fi + Fo * Fo * (Rr - 1.f)) *
+               (1.f - metallic) * (1.f - subsurface);
+    }
+
     PBRT_CPU_GPU
     SampledSpectrum DisneySubsurfaceF(Vector3f wo, Vector3f wi, Vector3f wh) const {
         Float rc = std::max<Float>(0.001f, roughness);
         Float FL = SchlickFresnel(AbsCosTheta(wi)); Float FV = SchlickFresnel(AbsCosTheta(wo));
         Float c2 = Dot(wi, wh);
-        // Cambio 8 (disney.brdf oficial de wdas/brdf, rama Hanrahan-Krueger
-        // l.110-115): el lóbulo dt replica el perfil «ss». Antes Fss90 usaba la
-        // forma de Fd90 (0.5+2*r*c2²) y se devolvía Fss crudo; ahora
-        // Fss90 = LdotH²*roughness y se aplica el perfil HK
-        // ss = 1.25*(Fss*(1/(cos_i+cos_v)-.5)+.5). (rc==roughness: GetBxDF ya
-        // clampea roughness a [0.001,1]).
-        // Float Fss90 = 0.5f + 2.f * rc * c2 * c2;  // anterior (forma de Fd90)
+        // Change 8 (official disney.brdf from wdas/brdf, Hanrahan-Krueger
+        // branch l.110-115): the dt lobe replicates the "ss" profile. Before,
+        // Fss90 used the Fd90 form (0.5+2*r*c2^2) and raw Fss was returned;
+        // now Fss90 = LdotH^2*roughness and the HK profile
+        // ss = 1.25*(Fss*(1/(cos_i+cos_v)-.5)+.5) is applied. (rc==roughness:
+        // GetBxDF already clamps roughness to [0.001,1].)
+        // Float Fss90 = 0.5f + 2.f * rc * c2 * c2;  // previous (Fd90 form)
         Float Fss90 = c2 * c2 * rc;
         Float Fss = Lerp(FL, 1.0f, Fss90) * Lerp(FV, 1.0f, Fss90);
         Float ss = 1.25f * (Fss * (1.f / (AbsCosTheta(wi) + AbsCosTheta(wo)) - 0.5f) + 0.5f);
-        // Cambio 9 (decisión delegada por el usuario al agente, 2026-12-19): se
-        // alinea con el disney.brdf oficial, que usa Cdlin (lineal) para todo el
-        // difuso (Fd y ss). El sqrt del cambio 7 venía de SampleDisneyDiffuse
-        // (función de muestreo) de la referencia 1, y las referencias son «solo
-        // conceptuales» según la cabecera de memory.md. Con los dos lóbulos
-        // lineales, el mix dr/dt reproduce exactamente mix(Fd,ss,subsurface)*Cdlin.
+        // Change 9: aligned with the official disney.brdf, which uses Cdlin
+        // (linear) for all of the diffuse (Fd and ss). The sqrt from change 7
+        // came from SampleDisneyDiffuse (sampling function) of reference 1,
+        // and the references are conceptual only. With both lobes linear,
+        // the dr/dt mix exactly reproduces mix(Fd,ss,subsurface)*Cdlin.
         SampledSpectrum s = color;
-        // SampledSpectrum s = Pow(color, 0.5f);//cambio 7 (ref. 1/Schutte, muestreo)
+        // SampledSpectrum s = Pow(color, 0.5f);// change 7 (ref. 1/Schutte, sampling)
         return InvPi * s * ss * (1.f - metallic) * subsurface;
     }
 
@@ -259,13 +290,15 @@ class DisneyBxDF {
             if (reflect) {
                 Float D = ggx.D(wh);
                 SampledSpectrum F = SampledSpectrum(FrDielectric(Dot(wo, wh), eta_m));// dielectric fresnel
-                Float G = ggx.G(wo,wi);
+                // Float G = ggx.G(wo,wi);  // disabled (change 11): pbrt's additive form
+                Float G = G_sep(wo, wi);
                 Float J = 1.f / std::abs(4.f * CosTheta(wo) * CosTheta(wi));
                 bsdf = (D * F * G) * J;
             } else {
                 Float F = FrDielectric(Dot(wo, wh), eta_m);
                 Float D = ggx.D(wh);
-                Float G = ggx.G(wo,wi);
+                // Float G = ggx.G(wo,wi);  // disabled (change 11): pbrt's additive form
+                Float G = G_sep(wo, wi);
                 Float denom = Sqr(Dot(wi, wh) + Dot(wo, wh) / etap);
                 SampledSpectrum specColor = Pow(color, 0.5f);
                 SampledSpectrum ft(specColor * (1.f - F) * D * G *
@@ -300,15 +333,15 @@ class DisneyBxDF {
             // main reflection
             Float D = ggx.D(wh);
             SampledSpectrum FD =SampledSpectrum(FrDielectric(Dot(wo, wh), eta_m));//dielectric fresnel
-            // specularTint (ref-1 DisneyFresnel, cambio 6 en memory.md): el
-            // tint se aplica al R0 del lóbulo metálico — escala el R0 derivado
-            // del IOR y se mezcla con baseColor por metallic —, no al lóbulo
-            // dieléctrico. Efecto solo para 0 < metallic < 1; en los extremos
-            // se descarta (metallic=0 gana la dieléctrica, metallic=1 gana
-            // baseColor).
+            // specularTint (ref-1 DisneyFresnel, change 6: the
+            // tint is applied to the metallic lobe's R0 — it scales the R0
+            // derived from the IOR and mixes it with baseColor by metallic —,
+            // not to the dielectric lobe. Effect only for 0 < metallic < 1;
+            // at the extremes it is discarded (metallic=0 picks the
+            // dielectric, metallic=1 picks baseColor).
             // if (specularTint>0) { Cspec0 = SchlickF0FromEta(eta_m)*Ctint;
             //  SchlickF = Lerp(FH, Cspec0, 1); FD = Lerp(specularTint, FD, SchlickF); }
-            //  // desactivado: el tint se mezclaba en el lado dieléctrico
+            //  // disabled: the tint was mixed on the dielectric side
             SampledSpectrum R0 = SchlickF0FromEta(eta_m) *
                                  Lerp(specularTint, SampledSpectrum(1.f), Ctint);
             R0 = Lerp(metallic, R0, color);
@@ -316,13 +349,15 @@ class DisneyBxDF {
             SampledSpectrum FM = Lerp(FH, R0, SampledSpectrum(1.f));//metallic fresnel
 
             SampledSpectrum F = Lerp(metallic, FD, FM);
-            Float G = ggx.G(wo,wi);
+            // Float G = ggx.G(wo,wi);  // disabled (change 11): pbrt's additive form
+            Float G = G_sep(wo, wi);
 
             // coating
-            // Nota (cambio 5, memory.md): se mantiene la forma microfacet
-            // estándar (Smith G1 real + Jacobiano J) en vez de la forma Disney
-            // oficial (.25*Gr*Fr*Dr, sin J y con smithG_GGX ~4x más oscuro).
-            // El pdf de BRDF_PDF es la densidad inducida exacta de SampleCoating.
+            // Note change 5: the standard microfacet form
+            // (real Smith G1 + Jacobian J) is kept instead of the official
+            // Disney form (.25*Gr*Fr*Dr, without J and with smithG_GGX ~4x
+            // darker). The BRDF_PDF pdf is the exact induced density of
+            // SampleCoating.
             Float Dc = GTR1(CosTheta(wh), Lerp(clearcoatGloss, .1f, .001f));
             Float Fc = Lerp(FH, .04f, 1.0f);
             Float Gc = SmithGGXVN(wo, .25f) * SmithGGXVN(wi, .25f);
@@ -330,15 +365,19 @@ class DisneyBxDF {
             Float J = 1.f / std::abs(4.f * CosTheta(wo) * CosTheta(wi));
             SampledSpectrum spec = (D * F * G) * J;
             SampledSpectrum diffuse = DisneyDiffuseF(wo, wi, wh);
+            // Change 10: the retro is added to the diffuse (same sampling
+            // lobe and same cosine PDF; see DisneyRetroF). There is no old
+            // code to disable: this is a pure addition to BRDF_F.
+            diffuse += DisneyRetroF(wo, wi, wh);
             Float coat = (Dc * Fc * Gc) * J;
             SampledSpectrum coating = SampledSpectrum(clearcoat * coat);// * 0.25
             
             // sheen
-            // (ref-1: el sheen se suma dentro del peso del lóbulo difuso; aquí
-            //  ese peso es el mismo que usa DisneyDiffuseF:
+            // (ref-1: the sheen is added inside the diffuse lobe's weight;
+            //  here that weight is the same one used by DisneyDiffuseF:
             //  (1-metallic)*(1-subsurface))
             SampledSpectrum tintF = Lerp(sheenTint, SampledSpectrum(1), Ctint);
-            // SampledSpectrum sheenC = FH * sheen * tintF;  // desactivado: sin el peso del lóbulo difuso, el sheen aparecía en metálicos y subsurface
+            // SampledSpectrum sheenC = FH * sheen * tintF;  // disabled: without the diffuse lobe's weight, the sheen showed up on metallics and subsurface
             SampledSpectrum sheenC = FH * sheen * tintF * (1.f - metallic) * (1.f - subsurface);
 
             brdf = diffuse + sheenC + spec + coating;
@@ -425,18 +464,19 @@ class DisneyBxDF {
             bool tir = !Refract(wo, (Normal3f)wm, eta_m, &etap, &wi);
             if (SameHemisphere(wo, wi) || wi.z == 0 || tir)
                 return {};
-            // Las dos reglas de etap deben coincidir: Refract elige segun la
-            // orientacion de wm, BRDF_F/BRDF_PDF segun el hemisferio de wo.
-            // Si discrepan, el check de abajo no reproduciria el del PDF.
-            // Activo solo sin NDEBUG y solo en CPU (assert no existe en el
-            // path de dispositivo CUDA).
+            // The two etap rules must agree: Refract picks based on the
+            // orientation of wm, BRDF_F/BRDF_PDF based on the hemisphere of
+            // wo. If they disagree, the check below would not reproduce the
+            // one from the PDF.
+            // Active only without NDEBUG and only on CPU (assert does not
+            // exist in the CUDA device path).
 #if !defined(NDEBUG) && !defined(__CUDA_ARCH__)
             assert(std::abs(etap - etapFromWo(wo, eta_m)) < 1e-5f);
 #endif
-            // Descartar microfacetas backfacing, igual que BRDF_F/BRDF_PDF:
-            // sin esto la muestra tendria pdf = 0 con f evaluado abajo,
-            // con riesgo de 0/0 en el integrador. El wh usa la regla
-            // compartida etapFromWo para ser identico al calculo del PDF.
+            // Discard backfacing microfacets, same as BRDF_F/BRDF_PDF:
+            // without this the sample would have pdf = 0 with f evaluated
+            // below, risking 0/0 in the integrator. wh uses the shared
+            // etapFromWo rule to be identical to the PDF computation.
             Vector3f wh = Normalize(wi * etapFromWo(wo, eta_m) + wo);
             wh = FaceForward(wh, Normal3f(0, 0, 1));
             if (Dot(wh, wi) * CosTheta(wi) < 0 || Dot(wh, wo) * CosTheta(wo) < 0)
@@ -483,8 +523,8 @@ class DisneyBxDF {
             Float absCosWh = AbsCosTheta(wh);
             Float J = 1.0f / (4.f * AbsDot(wo, wh));
 
-            // El lóbulo trr se muestrea como reflexión especular, así que su
-            // PDF es el mismo que el del lóbulo especular.
+            // The trr lobe is sampled as a specular reflection, so its
+            // PDF is the same as the specular lobe's.
             Float pdfSpec = ggx.PDF(wo, wh) * J;
             Float pdfDiff = CosineHemispherePDF(AbsCosTheta(wi));
 
