@@ -24,7 +24,7 @@ TriangleMesh::TriangleMesh(const Transform &renderFromObject, bool reverseOrient
                            std::vector<int> indices, std::vector<Point3f> p,
                            std::vector<Vector3f> s, std::vector<Normal3f> n,
                            std::vector<Point2f> uv, std::vector<int> faceIndices,
-                           Allocator alloc)
+                           std::vector<int> materialIndices, Allocator alloc)
     : nTriangles(indices.size() / 3), nVertices(p.size()) {
     CHECK_EQ((indices.size() % 3), 0);
     ++nTriMeshes;
@@ -67,6 +67,11 @@ TriangleMesh::TriangleMesh(const Transform &renderFromObject, bool reverseOrient
         this->faceIndices = intBufferCache->LookupOrAdd(faceIndices, alloc);
     }
 
+    if (!materialIndices.empty()) {
+        CHECK_EQ(nTriangles, materialIndices.size());
+        this->materialIndices = intBufferCache->LookupOrAdd(materialIndices, alloc);
+    }
+
     // Make sure that we don't have too much stuff to be using integers to
     // index into things.
     CHECK_LE(p.size(), std::numeric_limits<int>::max());
@@ -81,7 +86,7 @@ std::string TriangleMesh::ToString() const {
     return StringPrintf(
         "[ TriangleMesh reverseOrientation: %s transformSwapsHandedness: %s "
         "nTriangles: %d nVertices: %d vertexIndices: %s p: %s n: %s "
-        "s: %s uv: %s faceIndices: %s ]",
+        "s: %s uv: %s faceIndices: %s materialIndices: %s ]",
         reverseOrientation, transformSwapsHandedness, nTriangles, nVertices,
         vertexIndices ? StringPrintf("%s", pstd::MakeSpan(vertexIndices, 3 * nTriangles))
                       : np,
@@ -89,7 +94,9 @@ std::string TriangleMesh::ToString() const {
         n ? StringPrintf("%s", pstd::MakeSpan(n, nVertices)) : np,
         s ? StringPrintf("%s", pstd::MakeSpan(s, nVertices)) : np,
         uv ? StringPrintf("%s", pstd::MakeSpan(uv, nVertices)) : np,
-        faceIndices ? StringPrintf("%s", pstd::MakeSpan(faceIndices, nTriangles)) : np);
+        faceIndices ? StringPrintf("%s", pstd::MakeSpan(faceIndices, nTriangles)) : np,
+        materialIndices ? StringPrintf("%s", pstd::MakeSpan(materialIndices, nTriangles))
+                        : np);
 }
 
 static void PlyErrorCallback(p_ply, const char *message) {

@@ -95,7 +95,7 @@ TEST(Triangle, Watertight) {
     }
 
     Transform identity;
-    TriangleMesh mesh(identity, false, indices, vertices, {}, {}, {}, {});
+    TriangleMesh mesh(identity, false, indices, vertices, {}, {}, {}, {}, {});
     pstd::vector<Shape> tris = Triangle::CreateTriangles(&mesh, Allocator());
 
     for (int i = 0; i < 100000; ++i) {
@@ -146,7 +146,7 @@ Triangle *GetRandomTriangle(std::function<Float()> value) {
     int indices[3] = {0, 1, 2};
     // Leaks...
     TriangleMesh *mesh = new TriangleMesh(identity, false, {indices, indices + 3},
-                                          {v, v + 3}, {}, {}, {}, {},
+                                          {v, v + 3}, {}, {}, {}, {}, {},
                                           Allocator());
     pstd::vector<Shape> triVec = Triangle::CreateTriangles(mesh, Allocator());
     EXPECT_EQ(1, triVec.size());
@@ -438,7 +438,7 @@ TEST(Triangle, BadCases) {
     std::vector<Point3f> p{Point3f(-1113.45459, -79.049614, -56.2431908),
                            Point3f(-1113.45459, -87.0922699, -56.2431908),
                            Point3f(-1113.45459, -79.2090149, -56.2431908)};
-    TriangleMesh mesh(identity, false, indices, p, {}, {}, {}, {}, Allocator());
+    TriangleMesh mesh(identity, false, indices, p, {}, {}, {}, {}, {}, Allocator());
     auto tris = Triangle::CreateTriangles(&mesh, Allocator());
     ASSERT_EQ(1, tris.size());
 
@@ -446,6 +446,42 @@ TEST(Triangle, BadCases) {
             Vector3f(-32.1072998, -183.355865, -144.607635), 0.9999);
 
     EXPECT_FALSE(tris[0].Intersect(ray).has_value());
+}
+
+TEST(Triangle, MaterialIndex) {
+    // 4 vertices, 3 triangles; exercise GetMaterialIndex() for
+    // distinct materials, -1 fallbacks, and no materialIndices.
+    Transform identity;
+    std::vector<Point3f> p{Point3f(0.f, 0.f, 0.f), Point3f(1.f, 0.f, 0.f),
+                           Point3f(0.f, 1.f, 0.f), Point3f(1.f, 1.f, 0.f)};
+    std::vector<int> indices{0, 1, 2, 0, 2, 3, 1, 3, 2};
+
+    // Three distinct materials (global indices 0, 1, 2).
+    TriangleMesh mesh(identity, false, indices, p, {}, {}, {}, {}, {0, 1, 2},
+                      Allocator());
+    auto tris = Triangle::CreateTriangles(&mesh, Allocator());
+    ASSERT_EQ(3, tris.size());
+    EXPECT_EQ(0, tris[0].CastOrNullptr<Triangle>()->GetMaterialIndex());
+    EXPECT_EQ(1, tris[1].CastOrNullptr<Triangle>()->GetMaterialIndex());
+    EXPECT_EQ(2, tris[2].CastOrNullptr<Triangle>()->GetMaterialIndex());
+
+    // -1 entries mean "use the shape's material" (fallback).
+    TriangleMesh fallbackMesh(identity, false, indices, p, {}, {}, {}, {}, {-1, 2, -1},
+                              Allocator());
+    auto fallbackTris = Triangle::CreateTriangles(&fallbackMesh, Allocator());
+    ASSERT_EQ(3, fallbackTris.size());
+    EXPECT_EQ(-1, fallbackTris[0].CastOrNullptr<Triangle>()->GetMaterialIndex());
+    EXPECT_EQ(2, fallbackTris[1].CastOrNullptr<Triangle>()->GetMaterialIndex());
+    EXPECT_EQ(-1, fallbackTris[2].CastOrNullptr<Triangle>()->GetMaterialIndex());
+
+    // No materialIndices at all: every triangle falls back.
+    TriangleMesh noMaterialMesh(identity, false, indices, p, {}, {}, {}, {}, {},
+                                Allocator());
+    auto noMaterialTris = Triangle::CreateTriangles(&noMaterialMesh, Allocator());
+    ASSERT_EQ(3, noMaterialTris.size());
+    EXPECT_EQ(-1, noMaterialTris[0].CastOrNullptr<Triangle>()->GetMaterialIndex());
+    EXPECT_EQ(-1, noMaterialTris[1].CastOrNullptr<Triangle>()->GetMaterialIndex());
+    EXPECT_EQ(-1, noMaterialTris[2].CastOrNullptr<Triangle>()->GetMaterialIndex());
 }
 
 TEST(BilinearPatch, Offset) {

@@ -426,7 +426,7 @@ OptiXAggregate::BVH OptiXAggregate::buildBVHForTriangles(
             mesh = alloc.new_object<TriangleMesh>(
                 *shape.renderFromObject, shape.reverseOrientation, plyMesh.triIndices,
                 plyMesh.p, std::vector<Vector3f>(), plyMesh.n, plyMesh.uv,
-                plyMesh.faceIndices, alloc);
+                plyMesh.faceIndices, std::vector<int>(), alloc);
         } else
             LOG_FATAL("Logic error in GPUAggregate::buildBVHForTriangles()");
 
@@ -498,6 +498,63 @@ OptiXAggregate::BVH OptiXAggregate::buildBVHForTriangles(
             triangleInputFlags[meshIndex] = getOptixGeometryFlags(true, alphaTexture);
             input.triangleArray.flags = &triangleInputFlags[meshIndex];
 
+            // Per-triangle material remapping (see materials_review.md §9,
+            // step 7): map global material indices to a local table of
+            // at most kMaxMaterialsPerMesh entries, assigned by first
+            // appearance (slot 0 = shape material, fallback for -1).
+            // The local index buffer is uploaded with cudaMemcpy, like
+            // the vertex indices, and the table is stored in the
+            // TriangleMeshRecord. Invalid or over-limit arrays fall
+            // back to the shape material with a single warning per mesh.
+            std::vector<Material> localMaterials;
+            const uint8_t *localMaterialIndicesGPU = nullptr;
+            int localMaterialCount = 0;
+            if (mesh->materialIndices != nullptr && mesh->nTriangles > 0) {
+                std::unordered_map<int, int> globalToLocal;
+                int nextLocal = 1;  // slot 0 reserved for the shape material
+                bool invalid = false;
+                for (int t = 0; t < mesh->nTriangles; ++t) {
+                    int globalIdx = mesh->materialIndices[t];
+                    if (globalIdx < -1 || globalIdx >= static_cast<int>(materials.size())) {
+                        invalid = true;
+                        break;
+                    }
+                    if (globalIdx >= 0 && !globalToLocal.count(globalIdx)) {
+                        if (nextLocal > kMaxMaterialsPerMesh) {
+                            invalid = true;
+                            break;
+                        }
+                        globalToLocal[globalIdx] = nextLocal++;
+                    }
+                }
+                if (!invalid && !globalToLocal.empty()) {
+                    std::vector<uint8_t> localIndicesHost(mesh->nTriangles);
+                    for (int t = 0; t < mesh->nTriangles; ++t) {
+                        int globalIdx = mesh->materialIndices[t];
+                        localIndicesHost[t] =
+                            static_cast<uint8_t>(globalIdx >= 0 ? globalToLocal[globalIdx] : 0);
+                    }
+                    uint8_t *localIndicesDevice = nullptr;
+                    CUDA_CHECK(cudaMalloc((void **)&localIndicesDevice,
+                                          mesh->nTriangles * sizeof(uint8_t)));
+                    CUDA_CHECK(cudaMemcpy(localIndicesDevice, localIndicesHost.data(),
+                                          mesh->nTriangles * sizeof(uint8_t),
+                                          cudaMemcpyHostToDevice));
+                    localMaterialIndicesGPU = localIndicesDevice;
+                    localMaterialCount = nextLocal;
+                    localMaterials.resize(nextLocal);
+                    localMaterials[0] = material;
+                    for (const auto &kv : globalToLocal)
+                        localMaterials[kv.second] = materials[kv.first];
+                } else if (invalid) {
+                    Warning(&shape.loc,
+                             "Discarding per-triangle material indices for "
+                             "shape %s: invalid index or more than %d "
+                             "distinct materials. Using shape material.",
+                             shape.name, kMaxMaterialsPerMesh);
+                }
+            }
+
             // Do this here, after the alpha texture has been consumed.
             shape.parameters.ReportUnused();
 
@@ -510,6 +567,11 @@ OptiXAggregate::BVH OptiXAggregate::buildBVHForTriangles(
             OPTIX_CHECK(optixSbtRecordPackHeader(intersectPG, &hgRecord));
             hgRecord.triRec.mesh = mesh;
             hgRecord.triRec.material = material;
+            hgRecord.triRec.localMaterialIndices = localMaterialIndicesGPU;
+            hgRecord.triRec.localMaterialCount = localMaterialCount;
+            for (int i = 0; i < localMaterialCount && i < static_cast<int>(localMaterials.size());
+                 ++i)
+                hgRecord.triRec.localMaterials[i] = localMaterials[i];
             hgRecord.triRec.alphaTexture = alphaTexture;
             hgRecord.triRec.areaLights = {};
             if (shape.lightIndex != -1) {

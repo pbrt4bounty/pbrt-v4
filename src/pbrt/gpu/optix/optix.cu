@@ -215,6 +215,19 @@ static __forceinline__ __device__ bool alphaKilled(const TriangleMeshRecord &rec
     }
 }
 
+// Resolve the material for the hit triangle. If the record has a local
+// remapping table, index it with the primitive index; otherwise fall
+// back to the shape's material. Guards against out-of-range indices.
+static __forceinline__ __device__ Material
+resolveTriangleMaterial(const TriangleMeshRecord &rec) {
+    if (!rec.localMaterialIndices || rec.localMaterialCount <= 0)
+        return rec.material;
+    uint8_t localIdx = rec.localMaterialIndices[optixGetPrimitiveIndex()];
+    if (localIdx >= static_cast<uint8_t>(rec.localMaterialCount))
+        return rec.material;
+    return rec.localMaterials[localIdx];
+}
+
 extern "C" __global__ void __closesthit__triangle() {
     const TriangleMeshRecord &rec = *(const TriangleMeshRecord *)optixGetSbtDataPointer();
 
@@ -222,7 +235,7 @@ extern "C" __global__ void __closesthit__triangle() {
 
     if (rec.mediumInterface && rec.mediumInterface->IsMediumTransition())
         intr.mediumInterface = rec.mediumInterface;
-    intr.material = rec.material;
+    intr.material = resolveTriangleMaterial(rec);
     if (!rec.areaLights.empty())
         intr.areaLight = rec.areaLights[optixGetPrimitiveIndex()];
 
@@ -650,7 +663,7 @@ extern "C" __global__ void __closesthit__randomHitTriangle() {
     SurfaceInteraction intr = getTriangleIntersection();
     p->intr = intr;
 
-    if (rec.material == p->material)
+    if (resolveTriangleMaterial(rec) == p->material)
         p->wrs.Add([&] __device__ () { return intr; }, 1.f);
 }
 

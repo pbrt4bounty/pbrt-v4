@@ -859,6 +859,16 @@ class Triangle {
         return 0.5f * Length(Cross(p1 - p0, p2 - p0));
     }
 
+    // Return the global material index for this triangle, or -1 if the
+    // mesh has no per-triangle material information or this triangle
+    // falls back to the shape's material. See materials_review.md,
+    // sections 6-9.
+    PBRT_CPU_GPU
+    int GetMaterialIndex() const {
+        const TriangleMesh *mesh = GetMesh();
+        return mesh->materialIndices ? mesh->materialIndices[triIndex] : -1;
+    }
+
     PBRT_CPU_GPU
     DirectionCone NormalBounds() const;
 

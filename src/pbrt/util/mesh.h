@@ -20,6 +20,12 @@
 
 namespace pbrt {
 
+// Maximum number of distinct per-triangle materials allowed for a
+// single mesh (see materials_review.md, sections 6-9). Global material
+// indices in TriangleMesh::materialIndices are bounded by this on the
+// GPU side (local table), and validated against it on the CPU side.
+inline constexpr int kMaxMaterialsPerMesh = 32;
+
 // TriangleMesh Definition
 class TriangleMesh {
   public:
@@ -27,7 +33,8 @@ class TriangleMesh {
     TriangleMesh(const Transform &renderFromObject, bool reverseOrientation,
                  std::vector<int> vertexIndices, std::vector<Point3f> p,
                  std::vector<Vector3f> S, std::vector<Normal3f> N,
-                 std::vector<Point2f> uv, std::vector<int> faceIndices, Allocator alloc);
+                 std::vector<Point2f> uv, std::vector<int> faceIndices,
+                 std::vector<int> materialIndices, Allocator alloc);
 
     std::string ToString() const;
 
@@ -43,6 +50,11 @@ class TriangleMesh {
     const Vector3f *s = nullptr;
     const Point2f *uv = nullptr;
     const int *faceIndices = nullptr;
+    // Per-triangle global material index, parallel to the triangles
+    // (one entry per triangle, in the same order as vertexIndices).
+    // -1 means "use the shape's material". nullptr means no
+    // per-triangle material information is present.
+    const int *materialIndices = nullptr;
     bool reverseOrientation, transformSwapsHandedness;
 };
 

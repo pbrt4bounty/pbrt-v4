@@ -12,23 +12,35 @@
 #include <pbrt/base/medium.h>
 #include <pbrt/base/shape.h>
 #include <pbrt/base/texture.h>
+#include <pbrt/util/mesh.h>
 #include <pbrt/util/pstd.h>
 #include <pbrt/wavefront/workitems.h>
 #include <pbrt/wavefront/workqueue.h>
 
 #include <optix.h>
 
+#include <cstdint>
+
 namespace pbrt {
 
-class TriangleMesh;
 class BilinearPatchMesh;
 
 struct TriangleMeshRecord {
-    const TriangleMesh *mesh;
+    const TriangleMesh *mesh = nullptr;
     Material material;
     FloatTexture alphaTexture;
     pstd::span<Light> areaLights;
     MediumInterface *mediumInterface;
+    // Per-triangle material remapping, local to this mesh only.
+    // localMaterialIndices[primitiveIndex] is an index into
+    // localMaterials (0 = the shape's material, fallback for -1).
+    // nullptr means "no remapping" and the caller must use `material`.
+    // The table holds kMaxMaterialsPerMesh + 1 entries: slot 0 is the
+    // fallback plus up to kMaxMaterialsPerMesh distinct global
+    // material indices, matching the CPU limit in scene.cpp.
+    const uint8_t *localMaterialIndices = nullptr;
+    int localMaterialCount = 0;
+    Material localMaterials[kMaxMaterialsPerMesh + 1];
 };
 
 struct BilinearMeshRecord {

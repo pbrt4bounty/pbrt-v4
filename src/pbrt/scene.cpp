@@ -1669,6 +1669,36 @@ Primitive BasicScene::CreateAggregate(
             return nullptr;
     };
 
+    // Validate per-triangle material indices once per mesh (see
+    // materials_review.md §9, step 4). Returns false if the array
+    // should be discarded (more than kMaxMaterialsPerMesh distinct
+    // materials, or an index < -1 or >= materials.size()); in that
+    // case it warns once per mesh and the caller falls back to the
+    // shape's material.
+    auto triangleMaterialArrayValid =
+        [&](const pstd::vector<pbrt::Shape> &shapes, const FileLoc *loc) -> bool {
+            std::set<int> distinctIndices;
+            bool invalid = false;
+            for (const auto &shape : shapes) {
+                if (auto *tri = shape.CastOrNullptr<Triangle>(); tri != nullptr) {
+                    int idx = tri->GetMaterialIndex();
+                    if (idx < -1 || idx >= static_cast<int>(materials.size()))
+                        invalid = true;
+                    else if (idx >= 0)
+                        distinctIndices.insert(idx);
+                }
+            }
+            if (invalid || distinctIndices.size() > kMaxMaterialsPerMesh) {
+                Warning(loc,
+                         "Discarding per-triangle material indices: "
+                         "invalid index or more than %d distinct materials. "
+                         "Using shape material.",
+                         kMaxMaterialsPerMesh);
+                return false;
+            }
+            return true;
+        };
+
     // Non-animated shapes
     auto CreatePrimitivesForShapes =
         [&](std::vector<ShapeSceneEntity> &shapes) -> std::vector<Primitive> {
@@ -1705,6 +1735,9 @@ Primitive BasicScene::CreateAggregate(
 
             pbrt::MediumInterface mi(findMedium(sh.insideMedium, &sh.loc),
                                      findMedium(sh.outsideMedium, &sh.loc));
+
+            // Validate per-triangle material indices once per mesh.
+            bool triangleMaterialsValid = triangleMaterialArrayValid(shapes, &sh.loc);
 
             auto iter = shapeIndexToAreaLights.find(i);
             for (size_t j = 0; j < shapes.size(); ++j) {
@@ -1755,11 +1788,23 @@ Primitive BasicScene::CreateAggregate(
                     // If color is invalid, use the default material (mtl)
                 }
 #endif
+                // Per-triangle material resolution: if this shape is a
+                // Triangle and the mesh's material array was valid and
+                // this triangle has an index >= 0, use materials[idx];
+                // otherwise keep the shape's material (mtl).
+                pbrt::Material triMaterial = mtl;
+                if (triangleMaterialsValid) {
+                    if (auto *tri = shapes[j].CastOrNullptr<Triangle>(); tri != nullptr) {
+                        int idx = tri->GetMaterialIndex();
+                        if (idx >= 0)
+                            triMaterial = materials[idx];
+                    }
+                }
                 if (!area && !mi.IsMediumTransition() && !alphaTex)
-                    primitives.push_back(new SimplePrimitive(shapes[j], mtl));
+                    primitives.push_back(new SimplePrimitive(shapes[j], triMaterial));
                 else
                     primitives.push_back(
-                        new GeometricPrimitive(shapes[j], mtl, area, mi, alphaTex));
+                        new GeometricPrimitive(shapes[j], triMaterial, area, mi, alphaTex));
             }
             sh.parameters.FreeParameters();
             sh = ShapeSceneEntity();
@@ -1805,6 +1850,9 @@ Primitive BasicScene::CreateAggregate(
             pbrt::MediumInterface mi(findMedium(sh.insideMedium, &sh.loc),
                                      findMedium(sh.outsideMedium, &sh.loc));
 
+            // Validate per-triangle material indices once per mesh.
+            bool triangleMaterialsValid = triangleMaterialArrayValid(shapes, &sh.loc);
+
             std::vector<Primitive> prims;
             for (auto &s : shapes) {
                 if (sh.lightIndex != -1) {
@@ -1812,11 +1860,21 @@ Primitive BasicScene::CreateAggregate(
                     ErrorExit(&sh.loc, "Animated area lights are not supported.");
                 }
 
+                // Per-triangle material resolution (see above).
+                pbrt::Material triMaterial = mtl;
+                if (triangleMaterialsValid) {
+                    if (auto *tri = s.CastOrNullptr<Triangle>(); tri != nullptr) {
+                        int idx = tri->GetMaterialIndex();
+                        if (idx >= 0)
+                            triMaterial = materials[idx];
+                    }
+                }
+
                 if (!mi.IsMediumTransition() && !alphaTex)
-                    prims.push_back(new SimplePrimitive(s, mtl));
+                    prims.push_back(new SimplePrimitive(s, triMaterial));
                 else
                     prims.push_back(new GeometricPrimitive(
-                        s, mtl, nullptr /* area light */, mi, alphaTex));
+                        s, triMaterial, nullptr /* area light */, mi, alphaTex));
             }
 
             // TODO: could try to be greedy or even segment them according
