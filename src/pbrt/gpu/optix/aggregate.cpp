@@ -90,6 +90,7 @@ struct __align__(OPTIX_SBT_RECORD_ALIGNMENT) OptiXAggregate::HitgroupRecord {
         TriangleMeshRecord triRec;
         BilinearMeshRecord bilinearRec;
         QuadricRecord quadricRec;
+        CurveRecord curveRec;
     };
 };
 
@@ -110,14 +111,15 @@ STAT_MEMORY_COUNTER("Memory/Acceleration structures", gpuBVHBytes);
 
 OptixTraversableHandle OptiXAggregate::buildOptixBVH(
     OptixDeviceContext optixContext, const std::vector<OptixBuildInput> &buildInputs,
-    ThreadLocal<cudaStream_t> &threadCUDAStreams) {
+    ThreadLocal<cudaStream_t> &threadCUDAStreams, uint32_t extraBuildFlags) {
     if (buildInputs.empty())
         return {};
 
     // Figure out memory requirements.
     OptixAccelBuildOptions accelOptions = {};
     accelOptions.buildFlags =
-        (OPTIX_BUILD_FLAG_ALLOW_COMPACTION | OPTIX_BUILD_FLAG_PREFER_FAST_TRACE);
+        (OPTIX_BUILD_FLAG_ALLOW_COMPACTION | OPTIX_BUILD_FLAG_PREFER_FAST_TRACE |
+         extraBuildFlags);
     accelOptions.motionOptions.numKeys = 1;
     accelOptions.operation = OPTIX_BUILD_OPERATION_BUILD;
 
@@ -786,8 +788,7 @@ OptiXAggregate::BVH OptiXAggregate::buildBVHForBLPs(
     std::vector<size_t> meshIndexToShapeIndex;
     for (size_t i = 0; i < shapes.size(); ++i) {
         const auto &shape = shapes[i];
-        if (shape.name == "bilinearmesh" || shape.name == "curve" ||
-            shape.name == "hairmesh")
+        if (shape.name == "bilinearmesh" || shape.name == "curve")
             meshIndexToShapeIndex.push_back(i);
     }
 
@@ -816,50 +817,6 @@ OptiXAggregate::BVH OptiXAggregate::buildBVHForBLPs(
             if (curveMesh) {
                 meshes[meshIndex] = curveMesh;
                 nPatches += curveMesh->nPatches;
-            }
-        } else if (shape.name == "hairmesh") {
-            // here all the code to check for a valid file, before call _diceCurveToBLP_
-            std::string filename = shape.parameters.GetOneString("hairfile", "");
-            if (!filename.empty()) {
-                printf("Have Hair mesh file: %s\n", filename.c_str());
-                //
-                cyHairFile hairfile;
-                // Load the hair model
-                int result = hairfile.LoadFromFile(filename.c_str());
-                //
-                printf("\nHair strands: %i\n", (int)hairfile.GetHeader().hair_count);
-                printf("Hair vertices: %i\n", (int)hairfile.GetHeader().point_count);
-
-                // for each hair segment coordinates
-                int segments = hairfile.GetHeader().d_segments;
-                int hairCount = hairfile.GetHeader().hair_count;
-                const unsigned short *curveSegments = hairfile.GetSegmentsArray();
-                //
-                Point3f pos;
-                int pIdx = 0;
-
-                // each loop is a entire curve
-                for (int hairIndex = 0; hairIndex < hairCount; hairIndex++) {
-                    //
-                    segments = curveSegments[hairIndex] + 1;
-                    std::vector<Point3f> curvepoints;
-
-                    // loop for each hair step
-                    for (int step = 0; step < segments; ++step, pIdx += 3) {
-                        pos.x = hairfile.GetPointsArray()[pIdx + 0];
-                        pos.y = hairfile.GetPointsArray()[pIdx + 1];
-                        pos.z = hairfile.GetPointsArray()[pIdx + 2];
-                        //
-                        curvepoints.push_back(pos);
-        }
-                    BilinearPatchMesh *curveMesh =
-                        diceCurveToBLP(shape, 5, 5, alloc, curvepoints);
-                    //
-                    if (curveMesh) {
-                        meshes[meshIndex] = curveMesh;
-                        nPatches += curveMesh->nPatches;
-                    }
-                }
             }
         }
     });
@@ -1077,6 +1034,239 @@ OptiXAggregate::BVH OptiXAggregate::buildBVHForQuadrics(
     return bvh;
 }
 
+// Builds native OptiX curve geometry for "optixcurve" shapes, following
+// makeHairGAS() from the OptiX SDK optixHair sample. Each shape reads a .hair
+// file (parameter "hairfile") and creates cubic B-spline segments through the
+// hair control points, using the hair thickness as curve width (or the file's
+// default thickness when the thickness array is absent). One hit group record
+// is packed per shape for each program group (stage 5).
+OptiXAggregate::BVH OptiXAggregate::buildBVHForOptiXCurves(
+    const std::vector<ShapeSceneEntity> &shapes, OptixDeviceContext optixContext,
+    const OptixProgramGroup &intersectPG, const OptixProgramGroup &shadowPG,
+    const OptixProgramGroup &randomHitPG,
+    const std::map<std::string, Material> &namedMaterials,
+    const std::vector<Material> &materials, const std::map<std::string, Medium> &media,
+    ThreadLocal<Allocator> &threadAllocators, ThreadLocal<cudaStream_t> &threadCUDAStreams) {
+    // Degree of the B-spline used for each hair strand segment. The optixHair
+    // sample uses cubic B-splines, so we follow its default.
+    constexpr int curveDegree = 3;
+
+    std::vector<size_t> shapeIndices;
+    for (size_t i = 0; i < shapes.size(); ++i)
+        if (shapes[i].name == "optixcurve")
+            shapeIndices.push_back(i);
+
+    if (shapeIndices.empty())
+        return {};
+
+    struct CurveGeometry {
+        std::vector<float> points;         // xyz triples, tightly packed
+        std::vector<float> widths;         // hair thickness per point
+        std::vector<unsigned int> indices; // first control point of each segment
+        Bounds3f bounds;
+    };
+    std::vector<CurveGeometry> geometries(shapeIndices.size());
+
+    for (size_t curveIndex = 0; curveIndex < shapeIndices.size(); ++curveIndex) {
+        const auto &shape = shapes[shapeIndices[curveIndex]];
+        CurveGeometry &geom = geometries[curveIndex];
+
+        std::string hairFilename = shape.parameters.GetOneString("hairfile", "");
+        if (hairFilename.empty()) {
+            Warning(&shape.loc, "optixcurve: no \"hairfile\" parameter specified.");
+            continue;
+        }
+
+        cyHairFile hairfile;
+        int loadResult = hairfile.LoadFromFile(hairFilename.c_str());
+        if (loadResult < 0) {
+            Warning(&shape.loc, "optixcurve: could not load hair file \"%s\" (error %d).",
+                    hairFilename.c_str(), loadResult);
+            continue;
+        }
+        // Consume the hairfile parameter after all uses of the shape parameters.
+        shape.parameters.ReportUnused();
+
+        const float *hairPoints = hairfile.GetPointsArray();
+        if (hairPoints == nullptr) {
+            Warning(&shape.loc, "optixcurve: hair file \"%s\" has no points.",
+                    hairFilename.c_str());
+            continue;
+        }
+
+        int hairCount = (int)hairfile.GetHeader().hair_count;
+        const unsigned short *hairSegmentsArray = hairfile.GetSegmentsArray();
+        const float *hairThickness = hairfile.GetThicknessArray();
+        unsigned int defaultSegments = hairfile.GetHeader().d_segments;
+        float defaultThickness = hairfile.GetHeader().d_thickness;
+
+        // Flatten the hair strands into vertices, widths, and segment indices.
+        // A strand with n control points yields n - curveDegree segments, and
+        // the index of each segment is the index of its first control point
+        // (the same rule as Hair::segments() in the OptiX SDK).
+        int pointOffset = 0;
+        float maxWidth = 0.f;
+        for (int hairIndex = 0; hairIndex < hairCount; ++hairIndex) {
+            int hairSegments = (hairSegmentsArray != nullptr)
+                                   ? hairSegmentsArray[hairIndex]
+                                   : (int)defaultSegments;
+            int strandPointCount = hairSegments + 1;
+
+            if (strandPointCount < curveDegree + 1) {
+                LOG_VERBOSE("optixcurve: hair %d of \"%s\" has only %d points; "
+                            "skipping it (at least %d are needed for degree %d).",
+                            hairIndex, hairFilename.c_str(), strandPointCount,
+                            curveDegree + 1, curveDegree);
+                continue;
+            }
+
+            for (int s = 0; s < strandPointCount - curveDegree; ++s)
+                geom.indices.push_back(pointOffset + s);
+
+            const float *strandPoints = hairPoints + 3 * pointOffset;
+            for (int p = 0; p < strandPointCount; ++p) {
+                int pointIndex = pointOffset + p;
+                // Bake the shape's object-to-render transform into the control
+                // points, as the other geometry builders do: top-level OptiX
+                // instances are created with an identity transform, so the
+                // scene Transform must be applied here.
+                Point3f pos = (*shape.renderFromObject)(
+                    Point3f(strandPoints[3 * p + 0], strandPoints[3 * p + 1],
+                            strandPoints[3 * p + 2]));
+                geom.bounds = Union(geom.bounds, Bounds3f(pos, pos));
+                geom.points.push_back(pos.x);
+                geom.points.push_back(pos.y);
+                geom.points.push_back(pos.z);
+                float width = (hairThickness != nullptr)
+                                  ? hairThickness[pointIndex]
+                                  : defaultThickness;
+                if (width > maxWidth)
+                    maxWidth = width;
+                geom.widths.push_back(width);
+            }
+            pointOffset += strandPointCount;
+        }
+
+        // Expand the bounds by the hair width, as the SDK does.
+        if (!geom.indices.empty()) {
+            geom.bounds.pMin -= Vector3f(maxWidth, maxWidth, maxWidth);
+            geom.bounds.pMax += Vector3f(maxWidth, maxWidth, maxWidth);
+        }
+    }
+
+    // Copy the geometry buffers to the device and fill the curve build inputs.
+    std::vector<OptixBuildInput> buildInputs(shapeIndices.size());
+    std::vector<CUdeviceptr> devicePointPtrs(shapeIndices.size());
+    std::vector<CUdeviceptr> deviceWidthPtrs(shapeIndices.size());
+    std::vector<CUdeviceptr> deviceIndexPtrs(shapeIndices.size());
+    std::vector<unsigned int> flags(shapeIndices.size(), OPTIX_GEOMETRY_FLAG_NONE);
+
+    cudaStream_t stream = threadCUDAStreams.Get();
+    unsigned int totalSegments = 0;
+
+    for (size_t curveIndex = 0; curveIndex < shapeIndices.size(); ++curveIndex) {
+        const CurveGeometry &geom = geometries[curveIndex];
+        if (geom.indices.empty())
+            continue;
+
+        unsigned int numVertices = (unsigned int)(geom.points.size() / 3);
+        unsigned int numSegments = (unsigned int)geom.indices.size();
+        totalSegments += numSegments;
+
+        CUdeviceptr pointsGPU;
+        CUDA_CHECK(cudaMalloc((void **)&pointsGPU,
+                               geom.points.size() * sizeof(float)));
+        CUDA_CHECK(cudaMemcpyAsync((void *)pointsGPU, geom.points.data(),
+                                   geom.points.size() * sizeof(float),
+                                   cudaMemcpyHostToDevice, stream));
+        devicePointPtrs[curveIndex] = pointsGPU;
+
+        CUdeviceptr widthsGPU;
+        CUDA_CHECK(cudaMalloc((void **)&widthsGPU,
+                               geom.widths.size() * sizeof(float)));
+        CUDA_CHECK(cudaMemcpyAsync((void *)widthsGPU, geom.widths.data(),
+                                   geom.widths.size() * sizeof(float),
+                                   cudaMemcpyHostToDevice, stream));
+        deviceWidthPtrs[curveIndex] = widthsGPU;
+
+        CUdeviceptr indicesGPU;
+        CUDA_CHECK(cudaMalloc((void **)&indicesGPU,
+                              geom.indices.size() * sizeof(unsigned int)));
+        CUDA_CHECK(cudaMemcpyAsync((void *)indicesGPU, geom.indices.data(),
+                                   geom.indices.size() * sizeof(unsigned int),
+                                   cudaMemcpyHostToDevice, stream));
+        deviceIndexPtrs[curveIndex] = indicesGPU;
+
+        OptixBuildInput &input = buildInputs[curveIndex];
+        input.type = OPTIX_BUILD_INPUT_TYPE_CURVES;
+        OptixBuildInputCurveArray &curveInput = input.curveArray;
+        curveInput.curveType = OPTIX_PRIMITIVE_TYPE_ROUND_CUBIC_BSPLINE;
+        curveInput.numPrimitives = numSegments;
+        curveInput.vertexBuffers = &devicePointPtrs[curveIndex];
+        curveInput.numVertices = numVertices;
+        curveInput.vertexStrideInBytes = 3 * sizeof(float);
+        curveInput.widthBuffers = &deviceWidthPtrs[curveIndex];
+        curveInput.widthStrideInBytes = sizeof(float);
+        curveInput.normalBuffers = nullptr;
+        curveInput.normalStrideInBytes = 0;
+        curveInput.indexBuffer = indicesGPU;
+        curveInput.indexStrideInBytes = sizeof(unsigned int);
+        curveInput.flag = flags[curveIndex];
+        curveInput.endcapFlags = 0;
+    }
+
+    BVH bvh;
+    for (size_t curveIndex = 0; curveIndex < shapeIndices.size(); ++curveIndex)
+        if (!geometries[curveIndex].indices.empty())
+            bvh.bounds = Union(bvh.bounds, geometries[curveIndex].bounds);
+
+    // Pack one hit group record per build input (stage 5). Shapes whose
+    // geometry could not be built get a zeroed record: they contain no
+    // primitives, so it is never read, but the slot keeps the SBT records
+    // aligned with the GAS geometry indices.
+    bvh.intersectHGRecords.resize(shapeIndices.size());
+    bvh.shadowHGRecords.resize(shapeIndices.size());
+    bvh.randomHitHGRecords.resize(shapeIndices.size());
+    for (size_t curveIndex = 0; curveIndex < shapeIndices.size(); ++curveIndex) {
+        HitgroupRecord &intersectRec = bvh.intersectHGRecords[curveIndex];
+        HitgroupRecord &shadowRec = bvh.shadowHGRecords[curveIndex];
+        HitgroupRecord &randomHitRec = bvh.randomHitHGRecords[curveIndex];
+
+        OPTIX_CHECK(optixSbtRecordPackHeader(intersectPG, &intersectRec));
+        if (!geometries[curveIndex].indices.empty()) {
+            const auto &shape = shapes[shapeIndices[curveIndex]];
+            intersectRec.curveRec.material = getMaterial(shape, namedMaterials, materials);
+            intersectRec.curveRec.mediumInterface =
+                getMediumInterface(shape, media, threadAllocators.Get());
+        }
+        shadowRec = intersectRec;
+        randomHitRec = intersectRec;
+        OPTIX_CHECK(optixSbtRecordPackHeader(shadowPG, &shadowRec));
+        OPTIX_CHECK(optixSbtRecordPackHeader(randomHitPG, &randomHitRec));
+    }
+
+    // Curve primitives need random vertex access so that the hit programs can
+    // read control points with optixGetCubicBSplineVertexData().
+    bvh.traversableHandle = buildOptixBVH(
+        optixContext, buildInputs, threadCUDAStreams,
+        OPTIX_BUILD_FLAG_ALLOW_RANDOM_VERTEX_ACCESS);
+
+    // The built GAS owns the geometry data, so the temporary device buffers
+    // can be released.
+    for (size_t curveIndex = 0; curveIndex < shapeIndices.size(); ++curveIndex) {
+        if (!geometries[curveIndex].indices.empty()) {
+            CUDA_CHECK(cudaFree((void *)devicePointPtrs[curveIndex]));
+            CUDA_CHECK(cudaFree((void *)deviceWidthPtrs[curveIndex]));
+            CUDA_CHECK(cudaFree((void *)deviceIndexPtrs[curveIndex]));
+        }
+    }
+
+    LOG_VERBOSE("optixcurve: built curve GAS with %u curve segments.",
+                totalSegments);
+
+    return bvh;
+}
+
 static void logCallback(unsigned int level, const char *tag, const char *message,
                         void *cbdata) {
     if (level <= 2)
@@ -1108,6 +1298,17 @@ OptixPipelineCompileOptions OptiXAggregate::getPipelineCompileOptions() {
     pipelineCompileOptions.usesMotionBlur = false;
     pipelineCompileOptions.numPayloadValues = 3;
     pipelineCompileOptions.numAttributeValues = 4;
+    // Primitive types used by the pipeline: triangles (plymesh), custom
+    // primitives (bilinear patches and quadric patches, both built with
+    // OPTIX_BUILD_INPUT_TYPE_CUSTOM_PRIMITIVES), and the curve types of the
+    // "optixcurve" shape (native curve geometry, builtin intersection
+    // modules): quadratic and cubic B-splines, following the OptiX SDK
+    // optixHair sample.
+    pipelineCompileOptions.usesPrimitiveTypeFlags =
+        OPTIX_PRIMITIVE_TYPE_FLAGS_TRIANGLE |
+        OPTIX_PRIMITIVE_TYPE_FLAGS_CUSTOM |
+        OPTIX_PRIMITIVE_TYPE_FLAGS_ROUND_QUADRATIC_BSPLINE |
+        OPTIX_PRIMITIVE_TYPE_FLAGS_ROUND_CUBIC_BSPLINE;
     // OPTIX_EXCEPTION_FLAG_NONE;
     pipelineCompileOptions.exceptionFlags =
         (OPTIX_EXCEPTION_FLAG_STACK_OVERFLOW | OPTIX_EXCEPTION_FLAG_TRACE_DEPTH);
@@ -1162,6 +1363,25 @@ OptixModule OptiXAggregate::createOptiXModule(OptixDeviceContext optixContext,
     LOG_VERBOSE("%s", log);
 
     return optixModule;
+}
+
+OptixModule OptiXAggregate::createBuiltinISModule(OptixDeviceContext optixContext,
+                                                  unsigned int builtinISModuleType) {
+    OptixModuleCompileOptions moduleCompileOptions = {};
+    moduleCompileOptions.maxRegisterCount = OPTIX_COMPILE_DEFAULT_MAX_REGISTER_COUNT;
+    moduleCompileOptions.debugLevel = OPTIX_COMPILE_DEBUG_LEVEL_NONE;
+
+    OptixPipelineCompileOptions pipelineCompileOptions = getPipelineCompileOptions();
+
+    OptixBuiltinISOptions builtinISOptions = {};
+    builtinISOptions.builtinISModuleType = static_cast<OptixPrimitiveType>(builtinISModuleType);
+
+    OptixModule module;
+    OPTIX_CHECK(
+        optixBuiltinISModuleGet(optixContext, &moduleCompileOptions, &pipelineCompileOptions,
+                                &builtinISOptions, &module));
+
+    return module;
 }
 
 OptixProgramGroup OptiXAggregate::createRaygenPG(const char *entrypoint) const {
@@ -1219,6 +1439,37 @@ OptixProgramGroup OptiXAggregate::createIntersectionPG(const char *closest,
         desc.hitgroup.moduleIS = optixModule;
         desc.hitgroup.entryFunctionNameIS = intersect;
     }
+
+    char log[4096];
+    size_t logSize = sizeof(log);
+    OptixProgramGroup pg;
+    OPTIX_CHECK_WITH_LOG(
+        optixProgramGroupCreate(optixContext, &desc, 1, &pgOptions, log, &logSize, &pg),
+        log);
+    LOG_VERBOSE("%s", log);
+
+    return pg;
+}
+
+// Creates a hit group program group for native curve primitives: the closest
+// hit and any hit programs come from optixModule, but the intersection program
+// is the builtin module for cubic B-spline curves (entryFunctionNameIS left
+// null), following the OptiX SDK optixHair sample.
+OptixProgramGroup OptiXAggregate::createBuiltinISHitGroupPG(const char *closest,
+                                                             const char *any) const {
+    OptixProgramGroupOptions pgOptions = {};
+    OptixProgramGroupDesc desc = {};
+    desc.kind = OPTIX_PROGRAM_GROUP_KIND_HITGROUP;
+
+    if (closest) {
+        desc.hitgroup.moduleCH = optixModule;
+        desc.hitgroup.entryFunctionNameCH = closest;
+    }
+    if (any) {
+        desc.hitgroup.moduleAH = optixModule;
+        desc.hitgroup.entryFunctionNameAH = any;
+    }
+    desc.hitgroup.moduleIS = builtinISModuleCubic;
 
     char log[4096];
     size_t logSize = sizeof(log);
@@ -1291,6 +1542,13 @@ OptiXAggregate::OptiXAggregate(
     // OptiX module
     optixModule = createOptiXModule(optixContext, (const char *)PBRT_EMBEDDED_PTX);
 
+    // Builtin intersection modules for native curve primitives ("optixcurve"),
+    // following the OptiX SDK optixHair sample.
+    builtinISModuleQuadratic =
+        createBuiltinISModule(optixContext, OPTIX_PRIMITIVE_TYPE_ROUND_QUADRATIC_BSPLINE);
+    builtinISModuleCubic =
+        createBuiltinISModule(optixContext, OPTIX_PRIMITIVE_TYPE_ROUND_CUBIC_BSPLINE);
+
     // Optix program groups...
     char log[4096];
     size_t logSize = sizeof(log);
@@ -1325,23 +1583,35 @@ OptiXAggregate::OptiXAggregate(
     OptixProgramGroup hitPGRandomHitQuadric = createIntersectionPG(
         "__closesthit__randomHitQuadric", nullptr, "__intersection__quadric");
 
+    // Hit groups for native curve primitives ("optixcurve"): the intersection
+    // program is the builtin cubic B-spline module (stage 5).
+    OptixProgramGroup hitPGCurve =
+        createBuiltinISHitGroupPG("__closesthit__curve", nullptr);
+    OptixProgramGroup anyhitPGShadowCurve =
+        createBuiltinISHitGroupPG(nullptr, "__anyhit__shadowCurve");
+    OptixProgramGroup hitPGRandomHitCurve =
+        createBuiltinISHitGroupPG("__closesthit__randomHitCurve", nullptr);
+
     // Optix pipeline...
     OptixProgramGroup allPGs[] = {raygenPGClosest,
                                   missPGNoOp,
                                   hitPGTriangle,
                                   hitPGBilinearPatch,
                                   hitPGQuadric,
+                                  hitPGCurve,
                                   raygenPGShadow,
                                   missPGShadow,
                                   anyhitPGShadowTriangle,
                                   anyhitPGShadowBilinearPatch,
                                   anyhitPGShadowQuadric,
+                                  anyhitPGShadowCurve,
                                   raygenPGShadowTr,
                                   missPGShadowTr,
                                   raygenPGRandomHit,
                                   hitPGRandomHitTriangle,
                                   hitPGRandomHitBilinearPatch,
-                                  hitPGRandomHitQuadric};
+                                  hitPGRandomHitQuadric,
+                                  hitPGRandomHitCurve};
 
     OptixPipelineCompileOptions pipelineCompileOptions = getPipelineCompileOptions();
 
@@ -1432,7 +1702,7 @@ OptiXAggregate::OptiXAggregate(
         if (shape.name != "sphere" && shape.name != "cylinder" && shape.name != "disk" &&
             shape.name != "trianglemesh" && shape.name != "plymesh" &&
             shape.name != "loopsubdiv" && shape.name != "bilinearmesh" &&
-            shape.name != "curve" && shape.name != "hairmesh")
+            shape.name != "curve" && shape.name != "optixcurve")
             ErrorExit(&shape.loc, "%s: unknown shape", shape.name);
 
     LOG_VERBOSE("Starting to read PLY meshes");
@@ -1470,6 +1740,18 @@ OptiXAggregate::OptiXAggregate(
             media, shapeIndexToAreaLights, threadAllocators, threadCUDAStreams);
         int quadricSBTOffset = addHGRecords(quadricBVH);
         return new GAS{std::move(quadricBVH), quadricSBTOffset};
+    });
+
+    // Build the native curve GAS for "optixcurve" shapes (stages 4-5): the
+    // builder packs the hit group records, so the GAS joins the top-level IAS
+    // like the other geometry types.
+    AsyncJob<GAS *> *curveJob = RunAsync([&]() {
+        BVH curveBVH = buildBVHForOptiXCurves(
+            scene.shapes, optixContext, hitPGCurve, anyhitPGShadowCurve,
+            hitPGRandomHitCurve, namedMaterials, materials, media,
+            threadAllocators, threadCUDAStreams);
+        int curveSBTOffset = addHGRecords(curveBVH);
+        return new GAS{std::move(curveBVH), curveSBTOffset};
     });
 
     ///////////////////////////////////////////////////////////////////////////
@@ -1589,7 +1871,7 @@ OptiXAggregate::OptiXAggregate(
     gasInstance.flags =
         OPTIX_INSTANCE_FLAG_NONE;  // TODO: OPTIX_INSTANCE_FLAG_DISABLE_ANYHIT
     LOG_VERBOSE("Starting to consume top-level GAS futures");
-    for (AsyncJob<GAS *> *job : {triJob, blpJob, quadricJob}) {
+    for (AsyncJob<GAS *> *job : {triJob, blpJob, quadricJob, curveJob}) {
         GAS *gas = job->GetResult();
         if (gas->bvh.traversableHandle) {
             gasInstance.traversableHandle = gas->bvh.traversableHandle;

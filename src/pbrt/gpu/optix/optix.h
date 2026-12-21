@@ -47,6 +47,11 @@ struct QuadricRecord {
     MediumInterface *mediumInterface;
 };
 
+struct CurveRecord {
+    Material material;
+    MediumInterface *mediumInterface;
+};
+
 struct RayIntersectParameters {
     OptixTraversableHandle traversable;
 

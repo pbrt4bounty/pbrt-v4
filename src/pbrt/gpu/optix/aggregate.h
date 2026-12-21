@@ -123,20 +123,39 @@ class OptiXAggregate : public WavefrontAggregate {
         ThreadLocal<Allocator> &threadAllocators,
         ThreadLocal<cudaStream_t> &threadCUDAStreams);
 
+    // Native OptiX curve geometry for "optixcurve" shapes (see resumen_gpu_hair.md,
+    // stages 4-5). Builds the curve GAS and packs one hit group record per shape
+    // for each of the intersect/shadow/randomHit program groups.
+    static BVH buildBVHForOptiXCurves(
+        const std::vector<ShapeSceneEntity> &shapes, OptixDeviceContext optixContext,
+        const OptixProgramGroup &intersectPG, const OptixProgramGroup &shadowPG,
+        const OptixProgramGroup &randomHitPG,
+        const std::map<std::string, Material> &namedMaterials,
+        const std::vector<Material> &materials,
+        const std::map<std::string, Medium> &media,
+        ThreadLocal<Allocator> &threadAllocators,
+        ThreadLocal<cudaStream_t> &threadCUDAStreams);
+
     int addHGRecords(const BVH &bvh);
 
     static OptixModule createOptiXModule(OptixDeviceContext optixContext,
                                          const char *ptx);
+    static OptixModule createBuiltinISModule(OptixDeviceContext optixContext,
+                                             unsigned int builtinISModuleType);
     static OptixPipelineCompileOptions getPipelineCompileOptions();
 
     OptixProgramGroup createRaygenPG(const char *entrypoint) const;
     OptixProgramGroup createMissPG(const char *entrypoint) const;
     OptixProgramGroup createIntersectionPG(const char *closest, const char *any,
                                            const char *intersect) const;
+    // Hit group using the builtin intersection module for cubic B-spline curves
+    // (optixcurve); see createBuiltinISHitGroupPG in aggregate.cpp.
+    OptixProgramGroup createBuiltinISHitGroupPG(const char *closest,
+                                                const char *any) const;
 
     static OptixTraversableHandle buildOptixBVH(
         OptixDeviceContext optixContext, const std::vector<OptixBuildInput> &buildInputs,
-        ThreadLocal<cudaStream_t> &threadCUDAStreams);
+        ThreadLocal<cudaStream_t> &threadCUDAStreams, uint32_t extraBuildFlags = 0);
 
     CUDATrackedMemoryResource *memoryResource;
     std::mutex boundsMutex;
@@ -144,6 +163,8 @@ class OptiXAggregate : public WavefrontAggregate {
     CUstream cudaStream;
     OptixDeviceContext optixContext;
     OptixModule optixModule;
+    OptixModule builtinISModuleQuadratic = {};
+    OptixModule builtinISModuleCubic = {};
     OptixPipeline optixPipeline;
 
     struct ParamBufferState {
