@@ -163,7 +163,8 @@ class OptiXAggregate : public WavefrontAggregate {
     CUstream cudaStream;
     OptixDeviceContext optixContext;
     OptixModule optixModule;
-    OptixModule builtinISModuleQuadratic = {};
+    // Deactivated for now (future expansion): quadratic builtin module.
+    // OptixModule builtinISModuleQuadratic = {};
     OptixModule builtinISModuleCubic = {};
     OptixPipeline optixPipeline;
 

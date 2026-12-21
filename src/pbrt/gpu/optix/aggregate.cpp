@@ -809,8 +809,10 @@ OptiXAggregate::BVH OptiXAggregate::buildBVHForBLPs(
             BilinearPatchMesh *mesh = BilinearPatch::CreateMesh(
                 shape.renderFromObject, shape.reverseOrientation, shape.parameters,
                 &shape.loc, alloc);
-            meshes[meshIndex] = mesh;
-            nPatches += mesh->nPatches;
+            if (mesh) {
+                meshes[meshIndex] = mesh;
+                nPatches += mesh->nPatches;
+            }
         } else if (shape.name == "curve") {
             BilinearPatchMesh *curveMesh =
                 diceCurveToBLP(shape, 5 /* nseg */, 5 /* nvert */, alloc, {});
@@ -826,7 +828,8 @@ OptiXAggregate::BVH OptiXAggregate::buildBVHForBLPs(
     int aabbIndex = 0;
     for (size_t meshIndex = 0; meshIndex < meshes.size(); ++meshIndex) {
         meshAABBStartIndex[meshIndex] = aabbIndex;
-        aabbIndex += meshes[meshIndex]->nPatches;
+        if (meshes[meshIndex])
+            aabbIndex += meshes[meshIndex]->nPatches;
     }
 
     // Create build inputs
@@ -843,6 +846,8 @@ OptiXAggregate::BVH OptiXAggregate::buildBVHForBLPs(
     ParallelFor(0, nMeshes, [&](int64_t meshIndex) {
         Allocator alloc = threadAllocators.Get();
         BilinearPatchMesh *mesh = meshes[meshIndex];
+        if (!mesh)
+            return;
 
         OptixBuildInput &input = optixBuildInputs[meshIndex];
         input.type = OPTIX_BUILD_INPUT_TYPE_CUSTOM_PRIMITIVES;
@@ -1117,6 +1122,7 @@ OptiXAggregate::BVH OptiXAggregate::buildBVHForOptiXCurves(
                             "skipping it (at least %d are needed for degree %d).",
                             hairIndex, hairFilename.c_str(), strandPointCount,
                             curveDegree + 1, curveDegree);
+                pointOffset += strandPointCount;
                 continue;
             }
 
@@ -1307,7 +1313,9 @@ OptixPipelineCompileOptions OptiXAggregate::getPipelineCompileOptions() {
     pipelineCompileOptions.usesPrimitiveTypeFlags =
         OPTIX_PRIMITIVE_TYPE_FLAGS_TRIANGLE |
         OPTIX_PRIMITIVE_TYPE_FLAGS_CUSTOM |
-        OPTIX_PRIMITIVE_TYPE_FLAGS_ROUND_QUADRATIC_BSPLINE |
+        // Deactivated for now (future expansion): quadratic B-spline module
+        // is commented out; only cubic primitives are emitted.
+        // OPTIX_PRIMITIVE_TYPE_FLAGS_ROUND_QUADRATIC_BSPLINE |
         OPTIX_PRIMITIVE_TYPE_FLAGS_ROUND_CUBIC_BSPLINE;
     // OPTIX_EXCEPTION_FLAG_NONE;
     pipelineCompileOptions.exceptionFlags =
@@ -1544,8 +1552,11 @@ OptiXAggregate::OptiXAggregate(
 
     // Builtin intersection modules for native curve primitives ("optixcurve"),
     // following the OptiX SDK optixHair sample.
-    builtinISModuleQuadratic =
-        createBuiltinISModule(optixContext, OPTIX_PRIMITIVE_TYPE_ROUND_QUADRATIC_BSPLINE);
+    // Deactivated for now (future expansion): quadratic builtin module is
+    // not needed because buildBVHForOptiXCurves only emits cubic
+    // B-spline primitives. Uncomment when quadratic support is added.
+    // builtinISModuleQuadratic =
+    //     createBuiltinISModule(optixContext, OPTIX_PRIMITIVE_TYPE_ROUND_QUADRATIC_BSPLINE);
     builtinISModuleCubic =
         createBuiltinISModule(optixContext, OPTIX_PRIMITIVE_TYPE_ROUND_CUBIC_BSPLINE);
 
@@ -1758,12 +1769,13 @@ OptiXAggregate::OptiXAggregate(
     // Create IASes for instance definitions
     // TODO: better name here...
     struct Instance {
-        OptixTraversableHandle handles[3] = {};
-        int sbtOffsets[3] = {-1, -1, -1};
+        OptixTraversableHandle handles[4] = {};
+        int sbtOffsets[4] = {-1, -1, -1, -1};
         Bounds3f bounds;
 
         int NumValidHandles() const {
-            return (handles[0] ? 1 : 0) + (handles[1] ? 1 : 0) + (handles[2] ? 1 : 0);
+            return (handles[0] ? 1 : 0) + (handles[1] ? 1 : 0) + (handles[2] ? 1 : 0) +
+                   (handles[3] ? 1 : 0);
         }
     };
 
@@ -1820,6 +1832,16 @@ OptiXAggregate::OptiXAggregate(
             inst.handles[2] = quadricBVH.traversableHandle;
             inst.sbtOffsets[2] = addHGRecords(quadricBVH);
             inst.bounds = Union(inst.bounds, quadricBVH.bounds);
+        }
+
+        BVH curveBVH = buildBVHForOptiXCurves(
+            def.second->shapes, optixContext, hitPGCurve, anyhitPGShadowCurve,
+            hitPGRandomHitCurve, namedMaterials, materials, media,
+            threadAllocators, threadCUDAStreams);
+        if (curveBVH.traversableHandle) {
+            inst.handles[3] = curveBVH.traversableHandle;
+            inst.sbtOffsets[3] = addHGRecords(curveBVH);
+            inst.bounds = Union(inst.bounds, curveBVH.bounds);
         }
 
         std::lock_guard<std::mutex> lock(instanceMapMutex);
@@ -1923,7 +1945,7 @@ OptiXAggregate::OptiXAggregate(
                 Union(localBounds, (*sceneInstance.renderFromInstance)(in.bounds));
 
             size_t iasOffset = instanceIASOffset[index];
-            for (int i = 0; i < 3; ++i) {
+            for (int i = 0; i < 4; ++i) {
                 if (!in.handles[i])
                     continue;
 
