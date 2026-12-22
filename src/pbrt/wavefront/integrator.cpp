@@ -133,7 +133,9 @@ WavefrontPathIntegrator::WavefrontPathIntegrator(
     LOG_VERBOSE("Starting to create materials");
     std::map<std::string, pbrt::Material> namedMaterials;
     std::vector<pbrt::Material> materials;
-    scene.CreateMaterials(textures, &namedMaterials, &materials);
+    std::vector<std::pair<std::string, pbrt::Material>> orderedNamedMaterials;
+    scene.CreateMaterials(textures, &namedMaterials, &materials,
+                           &orderedNamedMaterials);
 
     haveBasicEvalMaterial.fill(false);
     haveUniversalEvalMaterial.fill(false);
@@ -160,13 +162,13 @@ WavefrontPathIntegrator::WavefrontPathIntegrator(
             dynamic_cast<CUDATrackedMemoryResource *>(memoryResource);
         CHECK(mr);
         aggregate = new OptiXAggregate(scene, mr, textures, shapeIndexToAreaLights, media,
-                                       namedMaterials, materials);
+                                       namedMaterials, materials, orderedNamedMaterials);
 #else
         LOG_FATAL("Options->useGPU was set without PBRT_BUILD_GPU_RENDERER enabled");
 #endif
     } else
         aggregate = new CPUAggregate(scene, textures, shapeIndexToAreaLights, media,
-                                     namedMaterials, materials);
+                                     namedMaterials, materials, orderedNamedMaterials);
 
     // Preprocess the light sources
     for (Light light : allLights)

@@ -1564,11 +1564,17 @@ pstd::vector<Shape> Shape::Create(
             displacedTrisDelta += plyMesh.triIndices.size() / 3 - origTriCount;
         }
 
+        // Displacement refines the mesh (see TriQuadMesh::Displace);
+        // discard per-triangle material indices so they stay aligned
+        // with the refined triIndices (fallback to shape material).
+        if (!displacementTexName.empty())
+            plyMesh.materialIndices.clear();
+
         if (!plyMesh.triIndices.empty()) {
             TriangleMesh *mesh = alloc.new_object<TriangleMesh>(
                 *renderFromObject, reverseOrientation, plyMesh.triIndices, plyMesh.p,
                 std::vector<Vector3f>(), plyMesh.n, plyMesh.uv, plyMesh.faceIndices,
-                std::vector<int>(), alloc);
+                plyMesh.materialIndices, alloc);
             shapes = Triangle::CreateTriangles(mesh, alloc);
         }
 

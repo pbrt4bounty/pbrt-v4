@@ -41,11 +41,14 @@ void RenderCPU(BasicScene &parsedScene) {
     LOG_VERBOSE("Starting materials");
     std::map<std::string, pbrt::Material> namedMaterials;
     std::vector<pbrt::Material> materials;
-    parsedScene.CreateMaterials(textures, &namedMaterials, &materials);
+    std::vector<std::pair<std::string, pbrt::Material>> orderedNamedMaterials;
+    parsedScene.CreateMaterials(textures, &namedMaterials, &materials,
+                                 &orderedNamedMaterials);
     LOG_VERBOSE("Finished materials");
 
     Primitive accel = parsedScene.CreateAggregate(textures, shapeIndexToAreaLights, media,
-                                                  namedMaterials, materials);
+                                                  namedMaterials, materials,
+                                                  orderedNamedMaterials);
 
     Camera camera = parsedScene.GetCamera();
     Film film = camera.GetFilm();

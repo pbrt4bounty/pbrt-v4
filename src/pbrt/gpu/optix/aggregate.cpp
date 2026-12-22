@@ -333,6 +333,11 @@ std::map<int, TriQuadMesh> OptiXAggregate::PreparePLYMeshes(
 
                 LOG_VERBOSE("Finished displacing mesh \"%s\" with \"%s\" -> %d tris",
                             filename, displacementTexName, plyMesh.triIndices.size() / 3);
+
+                // Displacement refines the mesh (see TriQuadMesh::Displace);
+                // discard per-triangle material indices so they stay aligned
+                // with the refined triIndices (fallback to shape material).
+                plyMesh.materialIndices.clear();
             }
         }
 
@@ -350,7 +355,9 @@ OptiXAggregate::BVH OptiXAggregate::buildBVHForTriangles(
     const OptixProgramGroup &randomHitPG,
     const std::map<std::string, FloatTexture> &floatTextures,
     const std::map<std::string, Material> &namedMaterials,
-    const std::vector<Material> &materials, const std::map<std::string, Medium> &media,
+    const std::vector<Material> &materials,
+    const std::vector<std::pair<std::string, Material>> &orderedNamedMaterials,
+    const std::map<std::string, Medium> &media,
     const std::map<int, pstd::vector<Light> *> &shapeIndexToAreaLights,
     ThreadLocal<Allocator> &threadAllocators,
     ThreadLocal<cudaStream_t> &threadCUDAStreams) {
@@ -426,7 +433,7 @@ OptiXAggregate::BVH OptiXAggregate::buildBVHForTriangles(
             mesh = alloc.new_object<TriangleMesh>(
                 *shape.renderFromObject, shape.reverseOrientation, plyMesh.triIndices,
                 plyMesh.p, std::vector<Vector3f>(), plyMesh.n, plyMesh.uv,
-                plyMesh.faceIndices, std::vector<int>(), alloc);
+                plyMesh.faceIndices, plyMesh.materialIndices, alloc);
         } else
             LOG_FATAL("Logic error in GPUAggregate::buildBVHForTriangles()");
 
@@ -498,14 +505,23 @@ OptiXAggregate::BVH OptiXAggregate::buildBVHForTriangles(
             triangleInputFlags[meshIndex] = getOptixGeometryFlags(true, alphaTexture);
             input.triangleArray.flags = &triangleInputFlags[meshIndex];
 
-            // Per-triangle material remapping (see materials_review.md §9,
-            // step 7): map global material indices to a local table of
+            // Resolve per-shape "material_names" before ReportUnused()
+            // (see below) so the parameter is consumed.
+            std::vector<Material> perMeshMaterials =
+                ResolvePerMeshMaterials(shape.parameters, &shape.loc, namedMaterials);
+
+            // Per-triangle material remapping :
+            // map material indices to a local table of
             // at most kMaxMaterialsPerMesh entries, assigned by first
             // appearance (slot 0 = shape material, fallback for -1).
-            // The local index buffer is uploaded with cudaMemcpy, like
-            // the vertex indices, and the table is stored in the
-            // TriangleMeshRecord. Invalid or over-limit arrays fall
-            // back to the shape material with a single warning per mesh.
+            // Only the per-shape "material_names" list can resolve
+            // indices; without it, indices >= 0 are ignored and the
+            // shape material is used for all triangles (single warning
+            // per mesh). The local index buffer is uploaded with
+            // cudaMemcpy, like the vertex indices, and the table is
+            // stored in the TriangleMeshRecord. Invalid or over-limit
+            // arrays fall back to the shape material with a single
+            // warning per mesh.
             std::vector<Material> localMaterials;
             const uint8_t *localMaterialIndicesGPU = nullptr;
             int localMaterialCount = 0;
@@ -513,9 +529,14 @@ OptiXAggregate::BVH OptiXAggregate::buildBVHForTriangles(
                 std::unordered_map<int, int> globalToLocal;
                 int nextLocal = 1;  // slot 0 reserved for the shape material
                 bool invalid = false;
+                int limit = !perMeshMaterials.empty()
+                    ? static_cast<int>(perMeshMaterials.size())
+                    : (!shape.materialName.empty()
+                        ? static_cast<int>(orderedNamedMaterials.size())
+                        : static_cast<int>(materials.size()));
                 for (int t = 0; t < mesh->nTriangles; ++t) {
                     int globalIdx = mesh->materialIndices[t];
-                    if (globalIdx < -1 || globalIdx >= static_cast<int>(materials.size())) {
+                    if (globalIdx < -1 || globalIdx >= limit) {
                         invalid = true;
                         break;
                     }
@@ -527,7 +548,7 @@ OptiXAggregate::BVH OptiXAggregate::buildBVHForTriangles(
                         globalToLocal[globalIdx] = nextLocal++;
                     }
                 }
-                if (!invalid && !globalToLocal.empty()) {
+                if (!invalid && !globalToLocal.empty() && !perMeshMaterials.empty()) {
                     std::vector<uint8_t> localIndicesHost(mesh->nTriangles);
                     for (int t = 0; t < mesh->nTriangles; ++t) {
                         int globalIdx = mesh->materialIndices[t];
@@ -545,13 +566,20 @@ OptiXAggregate::BVH OptiXAggregate::buildBVHForTriangles(
                     localMaterials.resize(nextLocal);
                     localMaterials[0] = material;
                     for (const auto &kv : globalToLocal)
-                        localMaterials[kv.second] = materials[kv.first];
+                        localMaterials[kv.second] = perMeshMaterials[kv.first];
                 } else if (invalid) {
                     Warning(&shape.loc,
                              "Discarding per-triangle material indices for "
                              "shape %s: invalid index or more than %d "
                              "distinct materials. Using shape material.",
                              shape.name, kMaxMaterialsPerMesh);
+                } else if (!globalToLocal.empty()) {
+                    // Valid indices but no "material_names": ignore them
+                    // and use the shape material for all triangles.
+                    Warning(&shape.loc,
+                            "Ignoring per-triangle material indices for "
+                            "shape %s without \"material_names\": using "
+                            "shape material.", shape.name);
                 }
             }
 
@@ -1558,7 +1586,8 @@ OptiXAggregate::OptiXAggregate(
     const std::map<int, pstd::vector<Light> *> &shapeIndexToAreaLights,
     const std::map<std::string, Medium> &media,
     const std::map<std::string, pbrt::Material> &namedMaterials,
-    const std::vector<pbrt::Material> &materials)
+    const std::vector<pbrt::Material> &materials,
+    const std::vector<std::pair<std::string, pbrt::Material>> &orderedNamedMaterials)
     : memoryResource(memoryResource), cudaStream(nullptr) {
     CUcontext cudaContext;
     CU_CHECK(cuCtxGetCurrent(&cudaContext));
@@ -1791,7 +1820,8 @@ OptiXAggregate::OptiXAggregate(
         BVH triangleBVH = buildBVHForTriangles(
             scene.shapes, plyMeshes, optixContext, hitPGTriangle, anyhitPGShadowTriangle,
             hitPGRandomHitTriangle, textures.floatTextures, namedMaterials, materials,
-            media, shapeIndexToAreaLights, threadAllocators, threadCUDAStreams);
+            orderedNamedMaterials, media, shapeIndexToAreaLights, threadAllocators,
+            threadCUDAStreams);
         int sbtOffset = addHGRecords(triangleBVH);
         return new GAS{std::move(triangleBVH), sbtOffset};
     });
@@ -1867,7 +1897,8 @@ OptiXAggregate::OptiXAggregate(
         BVH triangleBVH = buildBVHForTriangles(
             def.second->shapes, meshes, optixContext, hitPGTriangle,
             anyhitPGShadowTriangle, hitPGRandomHitTriangle, textures.floatTextures,
-            namedMaterials, materials, media, {}, threadAllocators, threadCUDAStreams);
+            namedMaterials, materials, orderedNamedMaterials, media, {},
+            threadAllocators, threadCUDAStreams);
         meshes.clear();
         if (triangleBVH.traversableHandle) {
             inst.handles[0] = triangleBVH.traversableHandle;

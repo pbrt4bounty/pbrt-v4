@@ -11,6 +11,7 @@
 #include <pbrt/util/lowdiscrepancy.h>
 #include <pbrt/util/memory.h>
 #include <pbrt/util/parallel.h>
+#include <pbrt/util/file.h>
 #include <pbrt/util/rng.h>
 #include <pbrt/util/sampling.h>
 
@@ -482,6 +483,98 @@ TEST(Triangle, MaterialIndex) {
     EXPECT_EQ(-1, noMaterialTris[0].CastOrNullptr<Triangle>()->GetMaterialIndex());
     EXPECT_EQ(-1, noMaterialTris[1].CastOrNullptr<Triangle>()->GetMaterialIndex());
     EXPECT_EQ(-1, noMaterialTris[2].CastOrNullptr<Triangle>()->GetMaterialIndex());
+}
+
+TEST(Triangle, PlyMaterialIndex) {
+    // ReadPLY must parse a per-face scalar `material_index` into
+    // TriQuadMesh::materialIndices, parallel to triIndices, and
+    // Triangle::CreateTriangles must expose it via GetMaterialIndex().
+    const std::string plyWithMaterials =
+        "ply\n"
+        "format ascii 1.0\n"
+        "element vertex 9\n"
+        "property float x\n"
+        "property float y\n"
+        "property float z\n"
+        "property float nx\n"
+        "property float ny\n"
+        "property float nz\n"
+        "element face 3\n"
+        "property list uchar int vertex_indices\n"
+        "property int material_index\n"
+        "end_header\n"
+        "0 0 0 0 0 1\n"
+        "1 0 0 0 0 1\n"
+        "0 1 0 0 0 1\n"
+        "2 0 0 0 0 1\n"
+        "3 0 0 0 0 1\n"
+        "2 1 0 0 0 1\n"
+        "4 0 0 0 0 1\n"
+        "5 0 0 0 0 1\n"
+        "4 1 0 0 0 1\n"
+        "3 0 1 2 0\n"
+        "3 3 4 5 1\n"
+        "3 6 7 8 -1\n";
+
+    const std::string plyWithoutMaterials =
+        "ply\n"
+        "format ascii 1.0\n"
+        "element vertex 9\n"
+        "property float x\n"
+        "property float y\n"
+        "property float z\n"
+        "property float nx\n"
+        "property float ny\n"
+        "property float nz\n"
+        "element face 3\n"
+        "property list uchar int vertex_indices\n"
+        "end_header\n"
+        "0 0 0 0 0 1\n"
+        "1 0 0 0 0 1\n"
+        "0 1 0 0 0 1\n"
+        "2 0 0 0 0 1\n"
+        "3 0 0 0 0 1\n"
+        "2 1 0 0 0 1\n"
+        "4 0 0 0 0 1\n"
+        "5 0 0 0 0 1\n"
+        "4 1 0 0 0 1\n"
+        "3 0 1 2\n"
+        "3 3 4 5\n"
+        "3 6 7 8\n";
+
+    const std::string filename = "ply_multimat_test.ply";
+    EXPECT_TRUE(WriteFileContents(filename, plyWithMaterials));
+    TriQuadMesh plyMesh = TriQuadMesh::ReadPLY(filename);
+    EXPECT_EQ(std::vector<int>({0, 1, 2, 3, 4, 5, 6, 7, 8}), plyMesh.triIndices);
+    EXPECT_EQ(std::vector<int>({0, 1, -1}), plyMesh.materialIndices);
+
+    // Build the TriangleMesh exactly as shapes.cpp does for plymesh.
+    Transform identity;
+    TriangleMesh mesh(identity, false, plyMesh.triIndices, plyMesh.p,
+                      std::vector<Vector3f>(), plyMesh.n, plyMesh.uv,
+                      plyMesh.faceIndices, plyMesh.materialIndices, Allocator());
+    auto tris = Triangle::CreateTriangles(&mesh, Allocator());
+    ASSERT_EQ(3, tris.size());
+    EXPECT_EQ(0, tris[0].CastOrNullptr<Triangle>()->GetMaterialIndex());
+    EXPECT_EQ(1, tris[1].CastOrNullptr<Triangle>()->GetMaterialIndex());
+    EXPECT_EQ(-1, tris[2].CastOrNullptr<Triangle>()->GetMaterialIndex());
+    EXPECT_EQ(0, remove(filename.c_str()));
+
+    // Without material_index, the array stays empty and every
+    // triangle falls back to the shape's material (-1).
+    EXPECT_TRUE(WriteFileContents(filename, plyWithoutMaterials));
+    TriQuadMesh noMaterialsMesh = TriQuadMesh::ReadPLY(filename);
+    EXPECT_TRUE(noMaterialsMesh.materialIndices.empty());
+    TriangleMesh fallbackMesh(
+        identity, false, noMaterialsMesh.triIndices, noMaterialsMesh.p,
+        std::vector<Vector3f>(), noMaterialsMesh.n, noMaterialsMesh.uv,
+        noMaterialsMesh.faceIndices, noMaterialsMesh.materialIndices,
+        Allocator());
+    auto fallbackTris = Triangle::CreateTriangles(&fallbackMesh, Allocator());
+    ASSERT_EQ(3, fallbackTris.size());
+    for (const Shape &tri : fallbackTris)
+        EXPECT_EQ(-1, tri.CastOrNullptr<Triangle>()->GetMaterialIndex());
+    EXPECT_EQ(0, remove(filename.c_str()));
 }
 
 TEST(BilinearPatch, Offset) {

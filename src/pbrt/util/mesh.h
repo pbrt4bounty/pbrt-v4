@@ -109,6 +109,11 @@ struct TriQuadMesh {
         // Prepare the output mesh
         TriQuadMesh outputMesh = *this;
         outputMesh.ConvertToOnlyTriangles();
+        // Displacement refines triangles, so per-triangle material
+        // indices would become misaligned; discard them (fallback
+        // to the shape's material in this phase).
+        if (!outputMesh.materialIndices.empty())
+            outputMesh.materialIndices.clear();
         if (outputMesh.n.empty())
             outputMesh.ComputeNormals();
         std::vector<int> oldTriIndices(outputMesh.triIndices);
@@ -135,6 +140,10 @@ struct TriQuadMesh {
     std::vector<Point2f> uv;
     std::vector<int> faceIndices;
     std::vector<int> triIndices, quadIndices;
+    // Per-triangle material index, parallel to triIndices
+    // (one entry per triangle). -1 means "use the shape's material";
+    // empty means no per-triangle material information is present.
+    std::vector<int> materialIndices;
 
   private:
     // TriQuadMesh Private Methods

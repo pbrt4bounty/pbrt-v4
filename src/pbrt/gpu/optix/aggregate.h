@@ -34,7 +34,8 @@ class OptiXAggregate : public WavefrontAggregate {
                    const std::map<int, pstd::vector<Light> *> &shapeIndexToAreaLights,
                    const std::map<std::string, Medium> &media,
                    const std::map<std::string, pbrt::Material> &namedMaterials,
-                   const std::vector<pbrt::Material> &materials);
+                   const std::vector<pbrt::Material> &materials,
+                   const std::vector<std::pair<std::string, pbrt::Material>> &orderedNamedMaterials);
 
     Bounds3f Bounds() const { return bounds; }
 
@@ -90,6 +91,7 @@ class OptiXAggregate : public WavefrontAggregate {
         const std::map<std::string, FloatTexture> &floatTextures,
         const std::map<std::string, Material> &namedMaterials,
         const std::vector<Material> &materials,
+        const std::vector<std::pair<std::string, Material>> &orderedNamedMaterials,
         const std::map<std::string, Medium> &media,
         const std::map<int, pstd::vector<Light> *> &shapeIndexToAreaLights,
         ThreadLocal<Allocator> &threadAllocators,
