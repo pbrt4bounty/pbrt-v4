@@ -228,8 +228,10 @@ void GUI::cursorPosCallback(GLFWwindow* window, double xpos, double ypos) {
     lastY = ypos;
 }
 
-GUI::GUI(std::string title, Vector2i resolution, Float movescale)
-    : resolution(resolution), moveScale(movescale) {
+GUI::GUI(std::string title, Vector2i resolution, Float movescale, Float initialFov,
+         Float initialLensRadius, Float initialFocalDistance)
+    : resolution(resolution), moveScale(movescale), fov(initialFov),
+      lensRadius(initialLensRadius), focalDistance(initialFocalDistance) {
     glfwSetErrorCallback(glfwErrorCallback);
     if (Options->fullscreen) {
         window = glfwCreateWindow(resolution.x, resolution.y, "Pbrt-v4",
@@ -308,17 +310,44 @@ DisplayState GUI::RefreshDisplay(int sample, int pixelsamples) {
 #endif
     float pixelScales[2] = {(float)width / (float)windowWidth,
                             (float)height / (float)windowHeight};
+    bool cameraChanged = false;
     //----------------------------
 #if !defined(__APPLE__)
     ImGui_ImplOpenGL3_NewFrame();
     ImGui_ImplGlfw_NewFrame();
     ImGui::NewFrame();
-    
-    // Animate a simple progress bar
+
     float progress = (float)sample / (float)pixelsamples;
-    ImGui::ProgressBar(progress, ImVec2(0.0f, 0.0f));
-    ImGui::Text("Rendered %s of %s samples.", std::to_string(sample).c_str(),
-                std::to_string(pixelsamples).c_str());
+
+    if (ImGui::Begin("Settings")) {
+        if (ImGui::SliderFloat("fov", &fov, 10.f, 170.f, "%.2f"))
+            cameraChanged = true;
+
+        if (ImGui::SliderFloat("lensradius", &lensRadius, 0.f, 1.f, "%.2f"))
+            cameraChanged = true;
+
+        if (ImGui::SliderFloat("focaldistance", &focalDistance, 1.f, 1e6f, "%.0f",
+                                ImGuiSliderFlags_Logarithmic))
+            cameraChanged = true;
+
+        ImGui::SliderFloat("exposure", &exposure, 0.1f, 10.f, "%.2f");
+    }
+    ImGui::End();
+
+    // Progress window: fixed at the bottom of the viewport
+    ImGui::SetNextWindowPos(ImVec2(0.f, ImGui::GetMainViewport()->Size.y - 80.f),
+                            ImGuiCond_Always);
+    ImGui::SetNextWindowSize(ImVec2(ImGui::GetMainViewport()->Size.x, 80.f),
+                             ImGuiCond_Always);
+    if (ImGui::Begin("Progress", nullptr,
+                      ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoResize |
+                          ImGuiWindowFlags_NoTitleBar)) {
+        // Animate a simple progress bar
+        ImGui::ProgressBar(progress, ImVec2(0.0f, 0.0f));
+        ImGui::Text("Rendered %s of %s samples.", std::to_string(sample).c_str(),
+                    std::to_string(pixelsamples).c_str());
+    }
+    ImGui::End();
 #endif
     //---------------------------
 #ifdef PBRT_BUILD_GPU_RENDERER
@@ -385,7 +414,7 @@ DisplayState GUI::RefreshDisplay(int sample, int pixelsamples) {
 
     if (glfwWindowShouldClose(window))
         return DisplayState::EXIT;
-    else if (process())
+    else if (cameraChanged || process())
         return DisplayState::RESET;
     else
         return DisplayState::NONE;

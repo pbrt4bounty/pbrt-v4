@@ -2849,8 +2849,18 @@ void SPPMIntegrator::Render() {
     GUI *gui = nullptr;
     if (Options->interactive && Options->displayServer.empty()) {
         Float moveScale = Length(pixelBounds.Diagonal()) / 1000.f;
+        Float initialFov = 90.f;
+        Float initialLensRadius = 0.f;
+        Float initialFocalDistance = 1e6f;
+        if (camera.Is<PerspectiveCamera>()) {
+            auto *perspectiveCamera = camera.Cast<const PerspectiveCamera>();
+            initialFov = perspectiveCamera->GetFov();
+            initialLensRadius = perspectiveCamera->GetLensRadius();
+            initialFocalDistance = perspectiveCamera->GetFocalDistance();
+        }
         Vector2i resolution = pixelBounds.Diagonal();
-        gui = new GUI(film.GetFilename(), resolution, moveScale);
+        gui = new GUI(film.GetFilename(), resolution, moveScale, initialFov,
+                      initialLensRadius, initialFocalDistance);
     }
     //------------------------------------------------------------
     // Initialize _pixels_ array for SPPM
@@ -2880,7 +2890,7 @@ void SPPMIntegrator::Render() {
         rgbMain[1] = "Combined.G";
         rgbMain[2] = "Combined.B";
     }
-    for (int iter = 0; iter < nIterations; ++iter) {
+    for (int iter = 0; iter < nIterations || gui; ++iter) {
         // Connect to display server for SPPM if requested
         if (iter == 0 && !Options->displayServer.empty()) {
             DisplayDynamic(film.GetFilename(), Point2i(pixelBounds.Diagonal()),
@@ -2917,14 +2927,28 @@ void SPPMIntegrator::Render() {
             DisplayState state = gui->RefreshDisplay(percentage, nIterations);
             if (state == DisplayState::EXIT)
                 break;
-            // new attempt..
             else if (state == DisplayState::RESET) {
-                // sampleIndex = firstSampleIndex - 1;
-                iter = 1;  // dirty trick that don't work as expected
+                if (camera.Is<PerspectiveCamera>()) {
+                    auto *perspectiveCamera = camera.Cast<PerspectiveCamera>();
+                    perspectiveCamera->SetFov(gui->fov);
+                    perspectiveCamera->SetLensRadius(gui->lensRadius);
+                    perspectiveCamera->SetFocalDistance(gui->focalDistance);
+                }
                 ParallelFor(0, resolution.x * resolution.y, [&](int i) {
                     Point2i pPixel(i % resolution.x, i / resolution.x);
+                    SPPMPixel &pixel = pixels[pPixel];
+                    pixel.radius = initialSearchRadius;
+                    pixel.Ld = RGB();
+                    pixel.tau = RGB();
+                    pixel.n = 0.f;
+                    pixel.m = 0;
+                    for (int c = 0; c < 3; ++c)
+                        pixel.Phi_i[c] = (Float)0;
+                    pixel.vp = SPPMPixel::VisiblePoint();
                     film.ResetPixel(pixelBounds.pMin + pPixel);
                 });
+                iter = -1;
+                continue;
             }
         }
         // Generate SPPM visible points
@@ -2949,6 +2973,8 @@ void SPPMIntegrator::Render() {
                     camera.GenerateRayDifferential(cs, lambda);
                 if (!crd || !crd->weight)
                     continue;
+                if (gui)
+                    crd->ray = gui->GetCameraTransform()(crd->ray);
                 SampledSpectrum beta = crd->weight;
                 RayDifferential &ray = crd->ray;
                 if (!Options->disablePixelJitter)

@@ -26,7 +26,8 @@ enum DisplayState { EXIT, RESET, NONE };
 
 class GUI {
   public:
-    GUI(std::string title, Vector2i resolution, Float moveScale);
+    GUI(std::string title, Vector2i resolution, Float moveScale, Float initialFov = 90.f,
+        Float initialLensRadius = 0.f, Float initialFocalDistance = 1e6f);
     ~GUI();
 
     RGB *MapFramebuffer() {
@@ -51,6 +52,9 @@ class GUI {
     // an abstraction layer on top of all this at this point.
     Transform GetCameraTransform() const { return movingFromCamera; }
     Float exposure = 1.f;
+    Float fov = 90.f;
+    Float lensRadius = 0.f;
+    Float focalDistance = 1e6f;
     bool printCameraTransform = false;
 
     void keyboardCallback(GLFWwindow *window, int key, int scan, int action, int mods);

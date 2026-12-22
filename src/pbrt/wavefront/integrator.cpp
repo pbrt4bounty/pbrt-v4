@@ -344,7 +344,17 @@ Float WavefrontPathIntegrator::Render() {
             ErrorExit(
                 "--interactive and --display-server cannot be used at the same time.");
         Float moveScale = Length(aggregate->Bounds().Diagonal()) / 1000.f;
-        gui = new GUI(film.GetFilename(), resolution, moveScale);
+        Float initialFov = 90.f;
+        Float initialLensRadius = 0.f;
+        Float initialFocalDistance = 1e6f;
+        if (camera.Is<PerspectiveCamera>()) {
+            auto *perspectiveCamera = camera.Cast<const PerspectiveCamera>();
+            initialFov = perspectiveCamera->GetFov();
+            initialLensRadius = perspectiveCamera->GetLensRadius();
+            initialFocalDistance = perspectiveCamera->GetFocalDistance();
+        }
+        gui = new GUI(film.GetFilename(), resolution, moveScale, initialFov,
+                      initialLensRadius, initialFocalDistance);
     }
 
     Timer timer;
@@ -506,6 +516,12 @@ Float WavefrontPathIntegrator::Render() {
             if (state == DisplayState::EXIT)
                 break;
             else if (state == DisplayState::RESET) {
+                if (camera.Is<PerspectiveCamera>()) {
+                    auto *perspectiveCamera = camera.Cast<PerspectiveCamera>();
+                    perspectiveCamera->SetFov(gui->fov);
+                    perspectiveCamera->SetLensRadius(gui->lensRadius);
+                    perspectiveCamera->SetFocalDistance(gui->focalDistance);
+                }
                 sampleIndex = firstSampleIndex - 1;
                 ParallelFor(
                     "Reset pixels", resolution.x * resolution.y,
