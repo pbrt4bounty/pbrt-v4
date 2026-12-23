@@ -518,13 +518,12 @@ static __device__ inline float4 EvaluateCubicBSplineDerivative(const float4 cp[4
 }
 
 static __forceinline__ __device__ SurfaceInteraction getCurveIntersection() {
-    OptixTraversableHandle gas = optixGetGASTraversableHandle();
-    unsigned int primIndex = optixGetPrimitiveIndex();
-    unsigned int sbtIndex = optixGetSbtGASIndex();
     Float u = optixGetCurveParameter();
 
     float4 cp[4];
-    optixGetCubicBSplineVertexData(gas, primIndex, sbtIndex, optixGetRayTime(), cp);
+    // Current-hit vertex data; the single-argument form reads the current
+    // ray time internally (replaces the deprecated 5-argument overload).
+    optixGetCubicBSplineVertexData(cp);
 
     float4 p = EvaluateCubicBSpline(cp, u);
     float4 d = EvaluateCubicBSplineDerivative(cp, u);

@@ -1134,7 +1134,8 @@ OptiXAggregate::BVH OptiXAggregate::buildBVHForQuadrics(
 // file (parameter "hairfile") and creates cubic B-spline segments through the
 // hair control points, using the hair thickness as curve width (or the file's
 // default thickness when the thickness array is absent). One hit group record
-// is packed per shape for each program group (stage 5).
+// is packed per built shape for each program group (stage 5); shapes whose
+// geometry fails to build are skipped with a Warning.
 OptiXAggregate::BVH OptiXAggregate::buildBVHForOptiXCurves(
     const std::vector<ShapeSceneEntity> &shapes, OptixDeviceContext optixContext,
     const OptixProgramGroup &intersectPG, const OptixProgramGroup &shadowPG,
@@ -1156,7 +1157,7 @@ OptiXAggregate::BVH OptiXAggregate::buildBVHForOptiXCurves(
 
     struct CurveGeometry {
         std::vector<float> points;         // xyz triples, tightly packed
-        std::vector<float> widths;         // hair thickness per point
+        std::vector<float> widths;         // hair radius per point
         std::vector<unsigned int> indices; // first control point of each segment
         Bounds3f bounds;
     };
@@ -1171,6 +1172,12 @@ OptiXAggregate::BVH OptiXAggregate::buildBVHForOptiXCurves(
             Warning(&shape.loc, "optixcurve: no \"hairfile\" parameter specified.");
             continue;
         }
+        // Optional width0/width1, the same parameters (and diameter
+        // convention) hairmesh uses in Curve::Create. When the scene does not
+        // specify them, the hair file thickness is used instead.
+        const Float width0 = shape.parameters.GetOneFloat("width0", -1.f);
+        const Float width1 = shape.parameters.GetOneFloat("width1", -1.f);
+        const bool useWidthParams = width0 >= 0.f && width1 >= 0.f;
 
         cyHairFile hairfile;
         int loadResult = hairfile.LoadFromFile(hairFilename.c_str());
@@ -1233,9 +1240,15 @@ OptiXAggregate::BVH OptiXAggregate::buildBVHForOptiXCurves(
                 geom.points.push_back(pos.x);
                 geom.points.push_back(pos.y);
                 geom.points.push_back(pos.z);
-                float width = (hairThickness != nullptr)
-                                  ? hairThickness[pointIndex]
-                                  : defaultThickness;
+                // OptiX curve width is a radius; hairmesh's width0/width1 are
+                // diameters, so halve them. Hair file thickness is already
+                // used as a radius.
+                float width = useWidthParams
+                                  ? Lerp((float)p / (float)(strandPointCount - 1),
+                                         width0, width1) * 0.5f
+                                  : (hairThickness != nullptr)
+                                        ? hairThickness[pointIndex]
+                                        : defaultThickness;
                 if (width > maxWidth)
                     maxWidth = width;
                 geom.widths.push_back(width);
@@ -1251,19 +1264,27 @@ OptiXAggregate::BVH OptiXAggregate::buildBVHForOptiXCurves(
     }
 
     // Copy the geometry buffers to the device and fill the curve build inputs.
-    std::vector<OptixBuildInput> buildInputs(shapeIndices.size());
-    std::vector<CUdeviceptr> devicePointPtrs(shapeIndices.size());
-    std::vector<CUdeviceptr> deviceWidthPtrs(shapeIndices.size());
-    std::vector<CUdeviceptr> deviceIndexPtrs(shapeIndices.size());
-    std::vector<unsigned int> flags(shapeIndices.size(), OPTIX_GEOMETRY_FLAG_NONE);
+    // Shapes whose geometry could not be built are dropped here: a zero-filled
+    // OptixBuildInput has type 0, which is not a valid OptixBuildInputType,
+    // and optixAccelBuild would abort the render with OPTIX_ERROR_INVALID_VALUE.
+    std::vector<size_t> validCurves;
+    validCurves.reserve(shapeIndices.size());
+    for (size_t curveIndex = 0; curveIndex < shapeIndices.size(); ++curveIndex)
+        if (!geometries[curveIndex].indices.empty())
+            validCurves.push_back(curveIndex);
+
+    const size_t numCurves = validCurves.size();
+    std::vector<OptixBuildInput> buildInputs(numCurves);
+    std::vector<CUdeviceptr> devicePointPtrs(numCurves);
+    std::vector<CUdeviceptr> deviceWidthPtrs(numCurves);
+    std::vector<CUdeviceptr> deviceIndexPtrs(numCurves);
+    std::vector<unsigned int> flags(numCurves, OPTIX_GEOMETRY_FLAG_NONE);
 
     cudaStream_t stream = threadCUDAStreams.Get();
     unsigned int totalSegments = 0;
 
-    for (size_t curveIndex = 0; curveIndex < shapeIndices.size(); ++curveIndex) {
-        const CurveGeometry &geom = geometries[curveIndex];
-        if (geom.indices.empty())
-            continue;
+    for (size_t slot = 0; slot < numCurves; ++slot) {
+        const CurveGeometry &geom = geometries[validCurves[slot]];
 
         unsigned int numVertices = (unsigned int)(geom.points.size() / 3);
         unsigned int numSegments = (unsigned int)geom.indices.size();
@@ -1275,7 +1296,7 @@ OptiXAggregate::BVH OptiXAggregate::buildBVHForOptiXCurves(
         CUDA_CHECK(cudaMemcpyAsync((void *)pointsGPU, geom.points.data(),
                                    geom.points.size() * sizeof(float),
                                    cudaMemcpyHostToDevice, stream));
-        devicePointPtrs[curveIndex] = pointsGPU;
+        devicePointPtrs[slot] = pointsGPU;
 
         CUdeviceptr widthsGPU;
         CUDA_CHECK(cudaMalloc((void **)&widthsGPU,
@@ -1283,7 +1304,7 @@ OptiXAggregate::BVH OptiXAggregate::buildBVHForOptiXCurves(
         CUDA_CHECK(cudaMemcpyAsync((void *)widthsGPU, geom.widths.data(),
                                    geom.widths.size() * sizeof(float),
                                    cudaMemcpyHostToDevice, stream));
-        deviceWidthPtrs[curveIndex] = widthsGPU;
+        deviceWidthPtrs[slot] = widthsGPU;
 
         CUdeviceptr indicesGPU;
         CUDA_CHECK(cudaMalloc((void **)&indicesGPU,
@@ -1291,50 +1312,48 @@ OptiXAggregate::BVH OptiXAggregate::buildBVHForOptiXCurves(
         CUDA_CHECK(cudaMemcpyAsync((void *)indicesGPU, geom.indices.data(),
                                    geom.indices.size() * sizeof(unsigned int),
                                    cudaMemcpyHostToDevice, stream));
-        deviceIndexPtrs[curveIndex] = indicesGPU;
+        deviceIndexPtrs[slot] = indicesGPU;
 
-        OptixBuildInput &input = buildInputs[curveIndex];
+        OptixBuildInput &input = buildInputs[slot];
         input.type = OPTIX_BUILD_INPUT_TYPE_CURVES;
         OptixBuildInputCurveArray &curveInput = input.curveArray;
         curveInput.curveType = OPTIX_PRIMITIVE_TYPE_ROUND_CUBIC_BSPLINE;
         curveInput.numPrimitives = numSegments;
-        curveInput.vertexBuffers = &devicePointPtrs[curveIndex];
+        curveInput.vertexBuffers = &devicePointPtrs[slot];
         curveInput.numVertices = numVertices;
         curveInput.vertexStrideInBytes = 3 * sizeof(float);
-        curveInput.widthBuffers = &deviceWidthPtrs[curveIndex];
+        curveInput.widthBuffers = &deviceWidthPtrs[slot];
         curveInput.widthStrideInBytes = sizeof(float);
         curveInput.normalBuffers = nullptr;
         curveInput.normalStrideInBytes = 0;
         curveInput.indexBuffer = indicesGPU;
         curveInput.indexStrideInBytes = sizeof(unsigned int);
-        curveInput.flag = flags[curveIndex];
+        curveInput.flag = flags[slot];
         curveInput.endcapFlags = 0;
     }
 
     BVH bvh;
-    for (size_t curveIndex = 0; curveIndex < shapeIndices.size(); ++curveIndex)
-        if (!geometries[curveIndex].indices.empty())
-            bvh.bounds = Union(bvh.bounds, geometries[curveIndex].bounds);
+    for (size_t slot = 0; slot < numCurves; ++slot)
+        bvh.bounds = Union(bvh.bounds, geometries[validCurves[slot]].bounds);
 
-    // Pack one hit group record per build input (stage 5). Shapes whose
-    // geometry could not be built get a zeroed record: they contain no
-    // primitives, so it is never read, but the slot keeps the SBT records
-    // aligned with the GAS geometry indices.
-    bvh.intersectHGRecords.resize(shapeIndices.size());
-    bvh.shadowHGRecords.resize(shapeIndices.size());
-    bvh.randomHitHGRecords.resize(shapeIndices.size());
-    for (size_t curveIndex = 0; curveIndex < shapeIndices.size(); ++curveIndex) {
-        HitgroupRecord &intersectRec = bvh.intersectHGRecords[curveIndex];
-        HitgroupRecord &shadowRec = bvh.shadowHGRecords[curveIndex];
-        HitgroupRecord &randomHitRec = bvh.randomHitHGRecords[curveIndex];
+    // Pack one hit group record per build input (stage 5). Only the built
+    // geometries get records, packed in the same order as the compacted build
+    // inputs, so the SBT records stay aligned with the GAS geometry indices
+    // (hit group SBT index = instance sbtOffset + geometry index in the GAS).
+    bvh.intersectHGRecords.resize(numCurves);
+    bvh.shadowHGRecords.resize(numCurves);
+    bvh.randomHitHGRecords.resize(numCurves);
+    for (size_t slot = 0; slot < numCurves; ++slot) {
+        HitgroupRecord &intersectRec = bvh.intersectHGRecords[slot];
+        HitgroupRecord &shadowRec = bvh.shadowHGRecords[slot];
+        HitgroupRecord &randomHitRec = bvh.randomHitHGRecords[slot];
 
         OPTIX_CHECK(optixSbtRecordPackHeader(intersectPG, &intersectRec));
-        if (!geometries[curveIndex].indices.empty()) {
-            const auto &shape = shapes[shapeIndices[curveIndex]];
-            intersectRec.curveRec.material = getMaterial(shape, namedMaterials, materials);
-            intersectRec.curveRec.mediumInterface =
-                getMediumInterface(shape, media, threadAllocators.Get());
-        }
+        // validCurves holds curve indices; map back to the shape via shapeIndices.
+        const auto &shape = shapes[shapeIndices[validCurves[slot]]];
+        intersectRec.curveRec.material = getMaterial(shape, namedMaterials, materials);
+        intersectRec.curveRec.mediumInterface =
+            getMediumInterface(shape, media, threadAllocators.Get());
         shadowRec = intersectRec;
         randomHitRec = intersectRec;
         OPTIX_CHECK(optixSbtRecordPackHeader(shadowPG, &shadowRec));
@@ -1349,12 +1368,10 @@ OptiXAggregate::BVH OptiXAggregate::buildBVHForOptiXCurves(
 
     // The built GAS owns the geometry data, so the temporary device buffers
     // can be released.
-    for (size_t curveIndex = 0; curveIndex < shapeIndices.size(); ++curveIndex) {
-        if (!geometries[curveIndex].indices.empty()) {
-            CUDA_CHECK(cudaFree((void *)devicePointPtrs[curveIndex]));
-            CUDA_CHECK(cudaFree((void *)deviceWidthPtrs[curveIndex]));
-            CUDA_CHECK(cudaFree((void *)deviceIndexPtrs[curveIndex]));
-        }
+    for (size_t slot = 0; slot < numCurves; ++slot) {
+        CUDA_CHECK(cudaFree((void *)devicePointPtrs[slot]));
+        CUDA_CHECK(cudaFree((void *)deviceWidthPtrs[slot]));
+        CUDA_CHECK(cudaFree((void *)deviceIndexPtrs[slot]));
     }
 
     LOG_VERBOSE("optixcurve: built curve GAS with %u curve segments.",
@@ -2147,7 +2164,7 @@ void OptiXAggregate::IntersectClosest(int maxRays, const RayQueue *rayQueue,
     cudaEventRecord(events.first);
 
     if (rootTraversable) {
-        RayIntersectParameters params;
+        RayIntersectParameters params = {};
         params.traversable = rootTraversable;
         params.rayQueue = rayQueue;
         params.nextRayQueue = nextRayQueue;
@@ -2190,7 +2207,7 @@ void OptiXAggregate::IntersectShadow(int maxRays, ShadowRayQueue *shadowRayQueue
     cudaEventRecord(events.first);
 
     if (rootTraversable) {
-        RayIntersectParameters params;
+        RayIntersectParameters params = {};
         params.traversable = rootTraversable;
         params.shadowRayQueue = shadowRayQueue;
         params.pixelSampleState = *pixelSampleState;
@@ -2229,7 +2246,7 @@ void OptiXAggregate::IntersectShadowTr(int maxRays, ShadowRayQueue *shadowRayQue
     cudaEventRecord(events.first);
 
     if (rootTraversable) {
-        RayIntersectParameters params;
+        RayIntersectParameters params = {};
         params.traversable = rootTraversable;
         params.shadowRayQueue = shadowRayQueue;
         params.pixelSampleState = *pixelSampleState;
@@ -2268,7 +2285,7 @@ void OptiXAggregate::IntersectOneRandom(
     cudaEventRecord(events.first);
 
     if (rootTraversable) {
-        RayIntersectParameters params;
+        RayIntersectParameters params = {};
         params.traversable = rootTraversable;
         params.subsurfaceScatterQueue = subsurfaceScatterQueue;
 
