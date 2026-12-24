@@ -54,5 +54,5 @@ My small contributions..
 
   - Added support for Optix Hair intended to improve performance on GPU hair rendering
 
-  - Expand the OSL support adde from a Pbrt-v4 fork(link)
+  - Extend the OSL support added from a Pbrt-v4 fork(link)
 
