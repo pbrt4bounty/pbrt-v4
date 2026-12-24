@@ -175,6 +175,9 @@ class WaterSurfaceBxDF;
 #if defined(PBRT_WITH_OSL)
 class OSLBxDF;
 #endif
+#if defined(PBRT_WITH_DISNEY)
+class DisneyBxDF;
+#endif
 
 // BxDF Definition
 class BxDF
@@ -188,6 +191,10 @@ class BxDF
 #if defined(PBRT_WITH_OSL)
                            ,
                            OSLBxDF
+#endif
+#if defined(PBRT_WITH_DISNEY)
+                           ,
+                           DisneyBxDF
 #endif
                            > {
   public:

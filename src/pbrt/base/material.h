@@ -37,6 +37,9 @@ class WaterSurfaceMaterial;
 #if defined(PBRT_WITH_OSL)
 class OSLMaterial;
 #endif
+#if defined(PBRT_WITH_DISNEY)
+class DisneyMaterial;
+#endif
 
 // Material Definition
 class Material
@@ -51,6 +54,10 @@ class Material
 #if defined(PBRT_WITH_OSL)
           ,
           OSLMaterial
+#endif
+#if defined(PBRT_WITH_DISNEY)
+          ,
+          DisneyMaterial
 #endif
           > {
   public:

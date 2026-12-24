@@ -204,6 +204,47 @@ DiffuseMaterial *DiffuseMaterial::Create(const TextureParameterDictionary &param
     return alloc.new_object<DiffuseMaterial>(reflectance, displacement, normalMap);
 }
 
+#if defined(PBRT_WITH_DISNEY)
+// DisneyMaterial
+std::string DisneyMaterial::ToString() const {
+    return StringPrintf(
+        "[ DisneyMaterial displacement: %s normapMap: %s reflectance: %s ]", displacement,
+        normalMap ? normalMap->ToString() : std::string("(nullptr)"), color);
+}
+
+DisneyMaterial *DisneyMaterial::Create(const TextureParameterDictionary &parameters,
+                                       Image *normalMap, const FileLoc *loc,
+                                       Allocator alloc) {
+    SpectrumTexture color =
+        parameters.GetSpectrumTexture("color", nullptr, SpectrumType::Albedo, alloc);
+    if (!color)
+        color = alloc.new_object<SpectrumConstantTexture>(
+            alloc.new_object<ConstantSpectrum>(0.5f));
+    FloatTexture metallic = parameters.GetFloatTexture("metallic", 0.f, alloc);
+    Float eta = parameters.GetOneFloat("eta", 1.5f);
+    FloatTexture roughness = parameters.GetFloatTexture("roughness", 0.5f, alloc);
+
+    Float specularTint = parameters.GetOneFloat("specularTint", 0.0f);
+    Float anisotropic = parameters.GetOneFloat("anisotropic", 0.0f);
+    Float sheen = parameters.GetOneFloat("sheen", 0.0f);
+    Float sheenTint = parameters.GetOneFloat("sheenTint", 0.5f);
+    Float clearcoat = parameters.GetOneFloat("clearcoat", 0.0f);
+    Float clearcoatGloss = parameters.GetOneFloat("clearcoatGloss", 1.0f);
+
+    Float specular = parameters.GetOneFloat("specular", 0.5f);
+    Float subsurface = parameters.GetOneFloat("subsurface", 0.0f);
+    Float transmission = parameters.GetOneFloat("transmission", 0.0f);
+    bool isSpecular = parameters.GetOneBool("isSpecular", false);
+
+    FloatTexture displacement = parameters.GetFloatTextureOrNull("displacement", alloc);
+    //
+    return alloc.new_object<DisneyMaterial>(
+        color, metallic, eta, roughness, specularTint, anisotropic, sheen, sheenTint,
+        clearcoat, clearcoatGloss, specular, subsurface, transmission, isSpecular,
+        displacement, normalMap);
+}
+#endif
+
 // ConductorMaterial Method Definitions
 std::string ConductorMaterial::ToString() const {
     return StringPrintf("[ ConductorMaterial displacement: %s normalMap: %s eta: %s "
@@ -688,6 +729,10 @@ Material Material::Create(const std::string &name,
 #if defined(PBRT_WITH_UNDERWATER)
     else if (name == "watersurface")
         material = WaterSurfaceMaterial::Create(parameters, normalMap, loc, alloc);
+#endif
+#if defined(PBRT_WITH_DISNEY)
+    else if (name == "disney")
+        material = DisneyMaterial::Create(parameters, normalMap, loc, alloc);
 #endif
     else
         ErrorExit(loc, "%s: material type unknown.", name);

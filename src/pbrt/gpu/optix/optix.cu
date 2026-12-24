@@ -215,6 +215,19 @@ static __forceinline__ __device__ bool alphaKilled(const TriangleMeshRecord &rec
     }
 }
 
+// Resolve the material for the hit triangle. If the record has a local
+// remapping table, index it with the primitive index; otherwise fall
+// back to the shape's material. Guards against out-of-range indices.
+static __forceinline__ __device__ Material
+resolveTriangleMaterial(const TriangleMeshRecord &rec) {
+    if (!rec.localMaterialIndices || rec.localMaterialCount <= 0)
+        return rec.material;
+    uint8_t localIdx = rec.localMaterialIndices[optixGetPrimitiveIndex()];
+    if (localIdx >= static_cast<uint8_t>(rec.localMaterialCount))
+        return rec.material;
+    return rec.localMaterials[localIdx];
+}
+
 extern "C" __global__ void __closesthit__triangle() {
     const TriangleMeshRecord &rec = *(const TriangleMeshRecord *)optixGetSbtDataPointer();
 
@@ -222,7 +235,7 @@ extern "C" __global__ void __closesthit__triangle() {
 
     if (rec.mediumInterface && rec.mediumInterface->IsMediumTransition())
         intr.mediumInterface = rec.mediumInterface;
-    intr.material = rec.material;
+    intr.material = resolveTriangleMaterial(rec);
     if (!rec.areaLights.empty())
         intr.areaLight = rec.areaLights[optixGetPrimitiveIndex()];
 
@@ -470,6 +483,124 @@ extern "C" __global__ void __intersection__bilinearPatch() {
 }
 
 ///////////////////////////////////////////////////////////////////////////
+// Native curve primitives ("optixcurve")
+
+// Evaluate a uniform cubic B-spline at parameter _u_, following the SDK
+// CubicInterpolator (optixHair sample, cuda/curve.h). The .w component of the
+// control points holds the hair radius, so it interpolates like position.
+static __device__ inline float4 EvaluateCubicBSpline(const float4 cp[4], Float u) {
+    Float u2 = u * u, u3 = u2 * u;
+    Float b0 = (1 - u) * (1 - u) * (1 - u) / 6;
+    Float b1 = (3 * u3 - 6 * u2 + 4) / 6;
+    Float b2 = (-3 * u3 + 3 * u2 + 3 * u + 1) / 6;
+    Float b3 = u3 / 6;
+    float4 p;
+    p.x = b0 * cp[0].x + b1 * cp[1].x + b2 * cp[2].x + b3 * cp[3].x;
+    p.y = b0 * cp[0].y + b1 * cp[1].y + b2 * cp[2].y + b3 * cp[3].y;
+    p.z = b0 * cp[0].z + b1 * cp[1].z + b2 * cp[2].z + b3 * cp[3].z;
+    p.w = b0 * cp[0].w + b1 * cp[1].w + b2 * cp[2].w + b3 * cp[3].w;
+    return p;
+}
+
+static __device__ inline float4 EvaluateCubicBSplineDerivative(const float4 cp[4],
+                                                               Float u) {
+    Float u2 = u * u;
+    Float c0 = -(1 - u) * (1 - u) / 2;
+    Float c1 = (9 * u2 - 12 * u) / 6;
+    Float c2 = (-9 * u2 + 6 * u + 3) / 6;
+    Float c3 = u2 / 2;
+    float4 d;
+    d.x = c0 * cp[0].x + c1 * cp[1].x + c2 * cp[2].x + c3 * cp[3].x;
+    d.y = c0 * cp[0].y + c1 * cp[1].y + c2 * cp[2].y + c3 * cp[3].y;
+    d.z = c0 * cp[0].z + c1 * cp[1].z + c2 * cp[2].z + c3 * cp[3].z;
+    d.w = c0 * cp[0].w + c1 * cp[1].w + c2 * cp[2].w + c3 * cp[3].w;
+    return d;
+}
+
+static __forceinline__ __device__ SurfaceInteraction getCurveIntersection() {
+    Float u = optixGetCurveParameter();
+
+    float4 cp[4];
+    // Current-hit vertex data; the single-argument form reads the current
+    // ray time internally (replaces the deprecated 5-argument overload).
+    optixGetCubicBSplineVertexData(cp);
+
+    float4 p = EvaluateCubicBSpline(cp, u);
+    float4 d = EvaluateCubicBSplineDerivative(cp, u);
+
+    float3 rayO = optixGetWorldRayOrigin();
+    float3 rayD = optixGetWorldRayDirection();
+    Vector3f rayDirection(rayD.x, rayD.y, rayD.z);
+    Float tHit = optixGetRayTmax();
+
+    // Hair shading follows pbrt's cylinder curve convention (shapes.cpp,
+    // Curve::IntersectRay / Curve::RecursiveIntersect): the control points
+    // are projected onto a plane perpendicular to the ray and _v_ comes from
+    // the distance to the curve axis. The builtin intersection program
+    // already provides the segment parameter _u_.
+    Vector3f dx = Cross(rayDirection,
+                        Vector3f(cp[3].x - cp[0].x, cp[3].y - cp[0].y,
+                                 cp[3].z - cp[0].z));
+    if (LengthSquared(dx) == 0) {
+        Vector3f dy;
+        CoordinateSystem(rayDirection, &dx, &dy);
+    }
+    Transform rayFromObject = LookAt(Point3f(rayO.x, rayO.y, rayO.z),
+                                     Point3f(rayO.x + rayD.x, rayO.y + rayD.y,
+                                              rayO.z + rayD.z),
+                                     dx);
+    Transform objectFromRay = Inverse(rayFromObject);
+
+    Point3f pc = rayFromObject(Point3f(p.x, p.y, p.z));
+    Vector3f dpdu(d.x, d.y, d.z);
+
+    // OptiX curve width is the hair radius; pbrt's "hit width" is the
+    // cylinder diameter.
+    Float hitWidth = 2 * p.w;
+
+    Float ptCurveDist = Length(Vector2f(pc.x, pc.y));
+    ptCurveDist = std::min(ptCurveDist, hitWidth / 2);
+
+    Vector3f dpcdw = rayFromObject(dpdu);
+    Float edgeFunc = dpcdw.x * -pc.y + pc.x * dpcdw.y;
+    Float v = (edgeFunc > 0) ? 0.5f + ptCurveDist / hitWidth
+                             : 0.5f - ptCurveDist / hitWidth;
+
+    // Cylinder appearance: rotate the plane-perpendicular direction so that
+    // _v_ keeps its cylindrical meaning (pbrt shapes.cpp, RecursiveIntersect).
+    Vector3f dpduPlane = objectFromRay.ApplyInverse(dpdu);
+    Vector3f dpdvPlane = Normalize(Vector3f(-dpduPlane.y, dpduPlane.x, 0)) * hitWidth;
+    Float theta = Lerp(v, -90, 90);
+    Transform rot = Rotate(-theta, dpduPlane);
+    dpdvPlane = rot(dpdvPlane);
+    Vector3f dpdv = objectFromRay(dpdvPlane);
+
+    Vector3f pError(hitWidth, hitWidth, hitWidth);
+    Point3fi pi(Point3f(p.x, p.y, p.z), pError);
+    return SurfaceInteraction(pi, {u, v}, -rayDirection, dpdu, dpdv, Normal3f(),
+                              Normal3f(), optixGetRayTime(), false);
+}
+
+extern "C" __global__ void __closesthit__curve() {
+    const CurveRecord &rec = *(const CurveRecord *)optixGetSbtDataPointer();
+
+    SurfaceInteraction intr = getCurveIntersection();
+    if (rec.mediumInterface && rec.mediumInterface->IsMediumTransition())
+        intr.mediumInterface = rec.mediumInterface;
+    intr.material = rec.material;
+
+    ProcessClosestIntersection(intr);
+}
+
+extern "C" __global__ void __anyhit__shadowCurve() {
+}
+
+extern "C" __global__ void __closesthit__randomHitCurve() {
+    // Hair materials don't support subsurface scattering, so this program
+    // should never run; it only keeps the randomHit SBT records aligned.
+}
+
+///////////////////////////////////////////////////////////////////////////
 // Random hit (for subsurface scattering)
 
 struct RandomHitPayload {
@@ -531,7 +662,7 @@ extern "C" __global__ void __closesthit__randomHitTriangle() {
     SurfaceInteraction intr = getTriangleIntersection();
     p->intr = intr;
 
-    if (rec.material == p->material)
+    if (resolveTriangleMaterial(rec) == p->material)
         p->wrs.Add([&] __device__ () { return intr; }, 1.f);
 }
 

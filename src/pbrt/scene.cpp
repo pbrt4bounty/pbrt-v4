@@ -1395,7 +1395,8 @@ void BasicScene::Done() {
 
 void BasicScene::CreateMaterials(const NamedTextures &textures,
                                  std::map<std::string, pbrt::Material> *namedMaterialsOut,
-                                 std::vector<pbrt::Material> *materialsOut) {
+                                 std::vector<pbrt::Material> *materialsOut,
+                                 std::vector<std::pair<std::string, pbrt::Material>> *orderedNamedMaterialsOut) {
     LOG_VERBOSE("Starting to consume %d normal map futures", normalMapJobs.size());
     std::lock_guard<std::mutex> lock(materialMutex);
     for (auto &job : normalMapJobs) {
@@ -1436,6 +1437,7 @@ void BasicScene::CreateMaterials(const NamedTextures &textures,
         class Material m = Material::Create(type, texDict, normalMap, *namedMaterialsOut,
                                             &mtl.loc, alloc);
         (*namedMaterialsOut)[name] = m;
+        orderedNamedMaterialsOut->push_back({name, m});
     }
 
     // Regular materials
@@ -1635,12 +1637,29 @@ std::vector<Light> BasicScene::CreateLights(
     return lights;
 }
 
+std::vector<Material> ResolvePerMeshMaterials(
+    const ParameterDictionary &parameters,
+    const FileLoc *loc,
+    const std::map<std::string, Material> &namedMaterials) {
+    std::vector<std::string> names = parameters.GetStringArray("material_names");
+    std::vector<Material> materials;
+    materials.reserve(names.size());
+    for (const std::string &name : names) {
+        auto iter = namedMaterials.find(name);
+        if (iter == namedMaterials.end())
+            ErrorExit(loc, "\"%s\": no named material defined.", name);
+        materials.push_back(iter->second);
+    }
+    return materials;
+}
+
 Primitive BasicScene::CreateAggregate(
     const NamedTextures &textures,
     const std::map<int, pstd::vector<Light> *> &shapeIndexToAreaLights,
     const std::map<std::string, Medium> &media,
     const std::map<std::string, pbrt::Material> &namedMaterials,
-    const std::vector<pbrt::Material> &materials) {
+    const std::vector<pbrt::Material> &materials,
+    const std::vector<std::pair<std::string, pbrt::Material>> &orderedNamedMaterials) {
     Allocator alloc;
     auto findMedium = [&media](const std::string &s, const FileLoc *loc) -> Medium {
         if (s.empty())
@@ -1669,6 +1688,55 @@ Primitive BasicScene::CreateAggregate(
             return nullptr;
     };
 
+    // Validate per-triangle material indices once per mesh.
+    // Returns false if the array
+    // should be discarded (more than kMaxMaterialsPerMesh distinct
+    // materials, or an index < -1 or >= the appropriate material
+    // space: the per-shape "material_names" list when present,
+    // otherwise the legacy NamedMaterial/global index space); in
+    // that case it warns once per mesh and the caller falls back to
+    // the shape's material. When the array is valid but no
+    // "material_names" list is present and it contains indices >= 0,
+    // the indices are ignored (not resolved against the global
+    // index space) and the shape's material is used for all
+    // triangles, with a single warning per mesh.
+    auto triangleMaterialArrayValid =
+        [&](const pstd::vector<pbrt::Shape> &shapes, const FileLoc *loc,
+             const std::vector<Material> &perMeshMaterials,
+             bool useNamedMaterials) -> bool {
+            std::set<int> distinctIndices;
+            bool invalid = false;
+            for (const auto &shape : shapes) {
+                if (auto *tri = shape.CastOrNullptr<Triangle>(); tri != nullptr) {
+                    int idx = tri->GetMaterialIndex();
+                    int limit = !perMeshMaterials.empty()
+                        ? static_cast<int>(perMeshMaterials.size())
+                        : (useNamedMaterials
+                            ? static_cast<int>(orderedNamedMaterials.size())
+                            : static_cast<int>(materials.size()));
+                    if (idx < -1 || idx >= limit)
+                        invalid = true;
+                    else if (idx >= 0)
+                        distinctIndices.insert(idx);
+                }
+            }
+            if (invalid || distinctIndices.size() > kMaxMaterialsPerMesh) {
+                Warning(loc,
+                         "Discarding per-triangle material indices: "
+                         "invalid index or more than %d distinct materials. "
+                         "Using shape material.",
+                         kMaxMaterialsPerMesh);
+                return false;
+            }
+            if (perMeshMaterials.empty() && !distinctIndices.empty()) {
+                Warning(loc,
+                        "Ignoring per-triangle material indices without "
+                        "\"material_names\": using shape material.");
+                return false;
+            }
+            return true;
+        };
+
     // Non-animated shapes
     auto CreatePrimitivesForShapes =
         [&](std::vector<ShapeSceneEntity> &shapes) -> std::vector<Primitive> {
@@ -1689,6 +1757,10 @@ Primitive BasicScene::CreateAggregate(
             if (shapes.empty())
                 continue;
 
+            // Resolve per-mesh materials before ReportUnused() so
+            // "material_names" is consumed.
+            std::vector<Material> perMeshMaterials =
+                ResolvePerMeshMaterials(sh.parameters, &sh.loc, namedMaterials);
             FloatTexture alphaTex = getAlphaTexture(sh.parameters, &sh.loc);
             sh.parameters.ReportUnused();  // do now so can grab alpha...
 
@@ -1705,6 +1777,13 @@ Primitive BasicScene::CreateAggregate(
 
             pbrt::MediumInterface mi(findMedium(sh.insideMedium, &sh.loc),
                                      findMedium(sh.outsideMedium, &sh.loc));
+
+            // Validate per-triangle material indices once per mesh.
+            // Only the per-shape "material_names" list can resolve
+            // indices; without it they are ignored and the shape's
+            // material is used for all triangles.
+            bool triangleMaterialsValid = triangleMaterialArrayValid(
+                shapes, &sh.loc, perMeshMaterials, !sh.materialName.empty());
 
             auto iter = shapeIndexToAreaLights.find(i);
             for (size_t j = 0; j < shapes.size(); ++j) {
@@ -1755,11 +1834,27 @@ Primitive BasicScene::CreateAggregate(
                     // If color is invalid, use the default material (mtl)
                 }
 #endif
+                // Per-triangle material resolution: if this shape is a
+                // Triangle and the mesh's material array was valid and
+                // this triangle has an index >= 0, resolve it against
+                // perMeshMaterials (the per-shape "material_names" list);
+                // otherwise keep the shape's material (mtl). Without
+                // "material_names", valid indices >= 0 make
+                // triangleMaterialsValid false, so the shape material
+                // is used for all triangles.
+                pbrt::Material triMaterial = mtl;
+                if (triangleMaterialsValid) {
+                    if (auto *tri = shapes[j].CastOrNullptr<Triangle>(); tri != nullptr) {
+                        int idx = tri->GetMaterialIndex();
+                        if (idx >= 0)
+                            triMaterial = perMeshMaterials[idx];
+                    }
+                }
                 if (!area && !mi.IsMediumTransition() && !alphaTex)
-                    primitives.push_back(new SimplePrimitive(shapes[j], mtl));
+                    primitives.push_back(new SimplePrimitive(shapes[j], triMaterial));
                 else
                     primitives.push_back(
-                        new GeometricPrimitive(shapes[j], mtl, area, mi, alphaTex));
+                        new GeometricPrimitive(shapes[j], triMaterial, area, mi, alphaTex));
             }
             sh.parameters.FreeParameters();
             sh = ShapeSceneEntity();
@@ -1786,6 +1881,10 @@ Primitive BasicScene::CreateAggregate(
             if (shapes.empty())
                 continue;
 
+            // Resolve per-mesh materials before ReportUnused() so
+            // "material_names" is consumed.
+            std::vector<Material> perMeshMaterials =
+                ResolvePerMeshMaterials(sh.parameters, &sh.loc, namedMaterials);
             FloatTexture alphaTex = getAlphaTexture(sh.parameters, &sh.loc);
             sh.parameters.ReportUnused();  // do now so can grab alpha...
 
@@ -1805,6 +1904,13 @@ Primitive BasicScene::CreateAggregate(
             pbrt::MediumInterface mi(findMedium(sh.insideMedium, &sh.loc),
                                      findMedium(sh.outsideMedium, &sh.loc));
 
+            // Validate per-triangle material indices once per mesh.
+            // Only the per-shape "material_names" list can resolve
+            // indices; without it they are ignored and the shape's
+            // material is used for all triangles.
+            bool triangleMaterialsValid = triangleMaterialArrayValid(
+                shapes, &sh.loc, perMeshMaterials, !sh.materialName.empty());
+
             std::vector<Primitive> prims;
             for (auto &s : shapes) {
                 if (sh.lightIndex != -1) {
@@ -1812,11 +1918,21 @@ Primitive BasicScene::CreateAggregate(
                     ErrorExit(&sh.loc, "Animated area lights are not supported.");
                 }
 
+                // Per-triangle material resolution (see above).
+                pbrt::Material triMaterial = mtl;
+                if (triangleMaterialsValid) {
+                    if (auto *tri = s.CastOrNullptr<Triangle>(); tri != nullptr) {
+                        int idx = tri->GetMaterialIndex();
+                        if (idx >= 0)
+                            triMaterial = perMeshMaterials[idx];
+                    }
+                }
+
                 if (!mi.IsMediumTransition() && !alphaTex)
-                    prims.push_back(new SimplePrimitive(s, mtl));
+                    prims.push_back(new SimplePrimitive(s, triMaterial));
                 else
                     prims.push_back(new GeometricPrimitive(
-                        s, mtl, nullptr /* area light */, mi, alphaTex));
+                        s, triMaterial, nullptr /* area light */, mi, alphaTex));
             }
 
             // TODO: could try to be greedy or even segment them according

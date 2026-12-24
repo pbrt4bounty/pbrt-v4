@@ -436,9 +436,35 @@ TriangleMesh *Triangle::CreateMesh(const Transform *renderFromObject,
         faceIndices = {};
     }
 
+    // Per-triangle material indices, parallel to the triangles.
+    // -1 means "use the shape's material". The >kMaxMaterialsPerMesh
+    // and global-index range checks are left to the CPU/GPU validation
+    // in scene.cpp / aggregate.cpp (see materials_review.md, sections
+    // 6-9). Here we only check size and the -1 lower bound.
+    std::vector<int> materialIndices = parameters.GetIntArray("materialIndices");
+    if (!materialIndices.empty() && materialIndices.size() != vi.size() / 3) {
+        Error(loc,
+              "Number of material indices %d does not match number of "
+              "triangles %d. Discarding material indices.",
+              int(materialIndices.size()), int(vi.size() / 3));
+        materialIndices = {};
+    } else {
+        for (int idx : materialIndices) {
+            if (idx < -1) {
+                Error(loc,
+                      "Material index %d is invalid (must be >= -1). "
+                      "Discarding material indices.",
+                      idx);
+                materialIndices = {};
+                break;
+            }
+        }
+    }
+
     return alloc.new_object<TriangleMesh>(
         *renderFromObject, reverseOrientation, std::move(vi), std::move(P), std::move(S),
-        std::move(N), std::move(uvs), std::move(faceIndices), alloc);
+        std::move(N), std::move(uvs), std::move(faceIndices),
+        std::move(materialIndices), alloc);
 }
 
 STAT_MEMORY_COUNTER("Memory/Curves", curveBytes);
@@ -1543,11 +1569,17 @@ pstd::vector<Shape> Shape::Create(
             displacedTrisDelta += plyMesh.triIndices.size() / 3 - origTriCount;
         }
 
+        // Displacement refines the mesh (see TriQuadMesh::Displace);
+        // discard per-triangle material indices so they stay aligned
+        // with the refined triIndices (fallback to shape material).
+        if (!displacementTexName.empty())
+            plyMesh.materialIndices.clear();
+
         if (!plyMesh.triIndices.empty()) {
             TriangleMesh *mesh = alloc.new_object<TriangleMesh>(
                 *renderFromObject, reverseOrientation, plyMesh.triIndices, plyMesh.p,
                 std::vector<Vector3f>(), plyMesh.n, plyMesh.uv, plyMesh.faceIndices,
-                alloc);
+                plyMesh.materialIndices, alloc);
             shapes = Triangle::CreateTriangles(mesh, alloc);
         }
 

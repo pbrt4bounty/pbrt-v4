@@ -352,36 +352,43 @@ class PerspectiveCamera : public ProjectiveCamera {
                       Vector3f _tiltNormal = Vector3f(0, 0, 1))
         : ProjectiveCamera(baseParameters, Perspective(fov, 1e-2f, 1000.f), screenWindow,
                            lensRadius, focalDist, shift),
-          tiltNormal(_tiltNormal) {
-        // Compute differential changes in origin for perspective camera rays
-        dxCamera =
-            cameraFromRaster(Point3f(1, 0, 0)) - cameraFromRaster(Point3f(0, 0, 0));
-        dyCamera =
-            cameraFromRaster(Point3f(0, 1, 0)) - cameraFromRaster(Point3f(0, 0, 0));
-
-        // Compute _cosTotalWidth_ for perspective camera
-        Point2f radius = Point2f(film.GetFilter().Radius());
-        Point3f pCorner(-radius.x, -radius.y, 0.f);
-        Vector3f wCornerCamera = Normalize(Vector3f(cameraFromRaster(pCorner)));
-        cosTotalWidth = wCornerCamera.z;
-        DCHECK_LT(.9999 * cosTotalWidth, std::cos(Radians(fov / 2)));
-
-        // Compute image plane area at $z=1$ for _PerspectiveCamera_
-        Point2i res = film.FullResolution();
-        Point3f pMin = cameraFromRaster(Point3f(0, 0, 0));
-        Point3f pMax = cameraFromRaster(Point3f(res.x, res.y, 0));
-        pMin /= pMin.z;
-        pMax /= pMax.z;
-        A = std::abs((pMax.x - pMin.x) * (pMax.y - pMin.y));
-
-        // Compute minimum differentials for _PerspectiveCamera_
-        FindMinimumDifferentials(this);
+          tiltNormal(_tiltNormal),
+          fov(fov) {
+        UpdateFromFov();
 
         // Compute for Tilted-Lens
         // image distance has been mapped to 0.01
         // both *100 to prevent float-point exception
         focalLength = focalDistance / (100.f * focalDistance + 1);
         CalculateBasisUV();
+    }
+
+    Float GetFov() const { return fov; }
+
+    void SetFov(Float newFov) {
+        if (newFov <= 0.f || newFov >= 180.f || newFov == fov)
+            return;
+        fov = newFov;
+        UpdateFromFov();
+    }
+
+    Float GetLensRadius() const { return lensRadius; }
+
+    void SetLensRadius(Float newLensRadius) {
+        if (newLensRadius < 0.f || newLensRadius == lensRadius)
+            return;
+        lensRadius = newLensRadius;
+        FindMinimumDifferentials(this);
+    }
+
+    Float GetFocalDistance() const { return focalDistance; }
+
+    void SetFocalDistance(Float newFocalDistance) {
+        if (newFocalDistance <= 0.f || newFocalDistance == focalDistance)
+            return;
+        focalDistance = newFocalDistance;
+        focalLength = focalDistance / (100.f * focalDistance + 1);
+        FindMinimumDifferentials(this);
     }
 
     PerspectiveCamera() = default;
@@ -431,10 +438,13 @@ class PerspectiveCamera : public ProjectiveCamera {
         basis_v = Normalize(Cross(tiltNormal, basis_u));
     }
 
+    void UpdateFromFov();
+
     // PerspectiveCamera Private Members
     Vector3f dxCamera, dyCamera;
     Float cosTotalWidth;
     Float A;
+    Float fov;
 
     Float focalLength;
     Vector3f tiltNormal = Vector3f(0, 0, 1);

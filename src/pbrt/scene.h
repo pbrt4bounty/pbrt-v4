@@ -256,6 +256,17 @@ struct TransformSet {
     Transform t[MaxTransforms];
 };
 
+// Resolve per-shape "material_names" into a vector indexed by slot.
+// The list is parallel to the per-triangle material_index values:
+// slot 0 is the shape's NamedMaterial, and -1 (fallback) is not part
+// of this list. Reading this parameter must happen before
+// ReportUnused(). ErrorExit if a name is not in namedMaterials.
+// Returns an empty vector when the parameter is absent.
+std::vector<Material> ResolvePerMeshMaterials(
+    const ParameterDictionary &parameters,
+    const FileLoc *loc,
+    const std::map<std::string, Material> &namedMaterials);
+
 // BasicScene Definition
 class BasicScene {
   public:
@@ -305,7 +316,8 @@ class BasicScene {
 
     void CreateMaterials(const NamedTextures &sceneTextures,
                          std::map<std::string, Material> *namedMaterials,
-                         std::vector<Material> *materials);
+                         std::vector<Material> *materials,
+                         std::vector<std::pair<std::string, Material>> *orderedNamedMaterials);
 
     std::vector<Light> CreateLights(
         const NamedTextures &textures,
@@ -318,7 +330,8 @@ class BasicScene {
         const std::map<int, pstd::vector<Light> *> &shapeIndexToAreaLights,
         const std::map<std::string, Medium> &media,
         const std::map<std::string, Material> &namedMaterials,
-        const std::vector<Material> &materials);
+        const std::vector<Material> &materials,
+        const std::vector<std::pair<std::string, Material>> &orderedNamedMaterials);
 
     std::unique_ptr<Integrator> CreateIntegrator(Camera camera, Sampler sampler,
                                                  Primitive accel,

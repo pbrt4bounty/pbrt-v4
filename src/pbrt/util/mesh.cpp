@@ -24,7 +24,7 @@ TriangleMesh::TriangleMesh(const Transform &renderFromObject, bool reverseOrient
                            std::vector<int> indices, std::vector<Point3f> p,
                            std::vector<Vector3f> s, std::vector<Normal3f> n,
                            std::vector<Point2f> uv, std::vector<int> faceIndices,
-                           Allocator alloc)
+                           std::vector<int> materialIndices, Allocator alloc)
     : nTriangles(indices.size() / 3), nVertices(p.size()) {
     CHECK_EQ((indices.size() % 3), 0);
     ++nTriMeshes;
@@ -67,6 +67,11 @@ TriangleMesh::TriangleMesh(const Transform &renderFromObject, bool reverseOrient
         this->faceIndices = intBufferCache->LookupOrAdd(faceIndices, alloc);
     }
 
+    if (!materialIndices.empty()) {
+        CHECK_EQ(nTriangles, materialIndices.size());
+        this->materialIndices = intBufferCache->LookupOrAdd(materialIndices, alloc);
+    }
+
     // Make sure that we don't have too much stuff to be using integers to
     // index into things.
     CHECK_LE(p.size(), std::numeric_limits<int>::max());
@@ -81,7 +86,7 @@ std::string TriangleMesh::ToString() const {
     return StringPrintf(
         "[ TriangleMesh reverseOrientation: %s transformSwapsHandedness: %s "
         "nTriangles: %d nVertices: %d vertexIndices: %s p: %s n: %s "
-        "s: %s uv: %s faceIndices: %s ]",
+        "s: %s uv: %s faceIndices: %s materialIndices: %s ]",
         reverseOrientation, transformSwapsHandedness, nTriangles, nVertices,
         vertexIndices ? StringPrintf("%s", pstd::MakeSpan(vertexIndices, 3 * nTriangles))
                       : np,
@@ -89,7 +94,9 @@ std::string TriangleMesh::ToString() const {
         n ? StringPrintf("%s", pstd::MakeSpan(n, nVertices)) : np,
         s ? StringPrintf("%s", pstd::MakeSpan(s, nVertices)) : np,
         uv ? StringPrintf("%s", pstd::MakeSpan(uv, nVertices)) : np,
-        faceIndices ? StringPrintf("%s", pstd::MakeSpan(faceIndices, nTriangles)) : np);
+        faceIndices ? StringPrintf("%s", pstd::MakeSpan(faceIndices, nTriangles)) : np,
+        materialIndices ? StringPrintf("%s", pstd::MakeSpan(materialIndices, nTriangles))
+                        : np);
 }
 
 static void PlyErrorCallback(p_ply, const char *message) {
@@ -248,6 +255,12 @@ std::string BilinearPatchMesh::ToString() const {
 struct FaceCallbackContext {
     int face[4];
     std::vector<int> triIndices, quadIndices;
+    // One entry per face in read order (including ignored faces),
+    // and raw material_index values, one per face. Scalar callbacks
+    // don't know the face length, so these are filtered after
+    // ply_read to keep materialIndices parallel to triIndices.
+    std::vector<int> faceLengths;
+    std::vector<int> materialIndices;
 };
 
 void rply_message_callback(p_ply ply, const char *message) {
@@ -283,6 +296,8 @@ int rply_face_callback(p_ply_argument argument) {
         Warning("plymesh: Ignoring face with %i vertices (only triangles and quads "
                 "are supported!)",
                 (int)length);
+        if (value_index == length - 1)
+            context->faceLengths.push_back((int)length);
         return 1;
     } else if (value_index < 0) {
         return 1;
@@ -292,6 +307,7 @@ int rply_face_callback(p_ply_argument argument) {
         context->face[value_index] = (int)ply_get_argument_value(argument);
 
     if (value_index == length - 1) {
+        context->faceLengths.push_back((int)length);
         if (length == 3)
             for (int i = 0; i < 3; ++i)
                 context->triIndices.push_back(context->face[i]);
@@ -315,6 +331,16 @@ int rply_faceindex_callback(p_ply_argument argument) {
     ply_get_argument_user_data(argument, (void **)&faceIndices, &flags);
 
     faceIndices->push_back((int)ply_get_argument_value(argument));
+
+    return 1;
+}
+
+int rply_materialindex_callback(p_ply_argument argument) {
+    FaceCallbackContext *context;
+    long flags;
+    ply_get_argument_user_data(argument, (void **)&context, &flags);
+
+    context->materialIndices.push_back((int)ply_get_argument_value(argument));
 
     return 1;
 }
@@ -400,11 +426,36 @@ TriQuadMesh TriQuadMesh::ReadPLY(const std::string &filename) {
                         &mesh.faceIndices, 0) != 0)
         mesh.faceIndices.reserve(faceCount);
 
+    if (ply_set_read_cb(ply, "face", "material_index",
+                        rply_materialindex_callback, &context, 0) != 0)
+        context.materialIndices.reserve(faceCount);
+
     if (ply_read(ply) == 0)
         ErrorExit("%s: unable to read the contents of PLY file", filename);
 
     mesh.triIndices = std::move(context.triIndices);
     mesh.quadIndices = std::move(context.quadIndices);
+
+    // Filter raw per-face material indices to triangles only, so the
+    // array stays parallel to triIndices (quads have no entry).
+    if (!context.materialIndices.empty()) {
+        if (context.materialIndices.size() == context.faceLengths.size()) {
+            for (size_t i = 0; i < context.faceLengths.size(); ++i)
+                if (context.faceLengths[i] == 3)
+                    mesh.materialIndices.push_back(context.materialIndices[i]);
+        }
+        // Validate: one entry per triangle and no value < -1.
+        bool invalid = mesh.materialIndices.size() != mesh.triIndices.size() / 3;
+        for (int idx : mesh.materialIndices)
+            if (idx < -1)
+                invalid = true;
+        if (invalid) {
+            Warning("%s: Discarding material_index values "
+                    "(size does not match triangles or value < -1)",
+                    filename);
+            mesh.materialIndices.clear();
+        }
+    }
 
     ply_close(ply);
 
@@ -427,15 +478,21 @@ void TriQuadMesh::ConvertToOnlyTriangles() {
         return;
 
     triIndices.reserve(triIndices.size() + 3 * quadIndices.size() / 2);
+    if (!materialIndices.empty())
+        materialIndices.reserve(materialIndices.size() + quadIndices.size() / 2);
 
     for (size_t i = 0; i < quadIndices.size(); i += 4) {
         triIndices.push_back(quadIndices[i]);  // 0, 1, 2 of original
         triIndices.push_back(quadIndices[i + 1]);
         triIndices.push_back(quadIndices[i + 3]);
+        if (!materialIndices.empty())
+            materialIndices.push_back(-1);
 
         triIndices.push_back(quadIndices[i]);  // 0, 2, 3 of original
         triIndices.push_back(quadIndices[i + 3]);
         triIndices.push_back(quadIndices[i + 2]);
+        if (!materialIndices.empty())
+            materialIndices.push_back(-1);
     }
 
     quadIndices.clear();
@@ -468,8 +525,8 @@ void TriQuadMesh::ComputeNormals() {
 
 std::string TriQuadMesh::ToString() const {
     return StringPrintf("[ TriQuadMesh p: %s n: %s uv: %s faceIndices: %s triIndices: %s "
-                        "quadIndices: %s ]",
-                        p, n, uv, faceIndices, triIndices, quadIndices);
+                        "quadIndices: %s materialIndices: %s ]",
+                        p, n, uv, faceIndices, triIndices, quadIndices, materialIndices);
 }
 
 }  // namespace pbrt

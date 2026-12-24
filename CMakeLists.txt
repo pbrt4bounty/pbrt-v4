@@ -136,6 +136,14 @@ if(PBRT_WITH_UNDERWATER)
   list (APPEND PBRT_DEFINITIONS "PBRT_WITH_UNDERWATER")
 endif()
 
+###########################################################################
+# Disney..
+option(PBRT_WITH_DISNEY "Build PBRT with Disney shader support." ON)
+
+if(PBRT_WITH_DISNEY)
+  list (APPEND PBRT_DEFINITIONS "PBRT_WITH_DISNEY")
+endif()
+
 #######################################
 # OSL..
 option(PBRT_WITH_OSL "Build PBRT with experimental OSL support." OFF)

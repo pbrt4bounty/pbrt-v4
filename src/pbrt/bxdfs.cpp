@@ -63,6 +63,11 @@ std::string ToString(TransportMode mode) {
 }
 
 // BxDF Method Definitions
+#if defined (PBRT_WITH_DISNEY)
+std::string DisneyBxDF::ToString() const {
+    return StringPrintf("[ DisneyBxDF Color: %s ]", color);
+}
+#endif
 std::string DiffuseBxDF::ToString() const {
     return StringPrintf("[ DiffuseBxDF R: %s ]", R);
 }
