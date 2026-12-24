@@ -48,5 +48,9 @@ My small contributions..
 
     
 
-  - (w.i.p)
+  - Added a custom implementation of Principled Hair material
+
+  - Expand Disney shader implementation from a Pbrt-v4 fork(link)
+
+  - Added support for Optix Hair to improve performance on GPU hair rendering
 
