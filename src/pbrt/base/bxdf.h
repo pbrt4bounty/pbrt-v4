@@ -156,6 +156,9 @@ class DiffuseTransmissionBxDF;
 class DielectricBxDF;
 class ThinDielectricBxDF;
 class HairBxDF;
+#if defined(PBRT_WITH_PRINCIPLED)
+class PrincipledHairBxDF;
+#endif
 class MeasuredBxDF;
 class ConductorBxDF;
 class NormalizedFresnelBxDF;
@@ -173,6 +176,10 @@ class BxDF
     : public TaggedPointer<DiffuseTransmissionBxDF, DiffuseBxDF, CoatedDiffuseBxDF,
                            CoatedConductorBxDF, DielectricBxDF, ThinDielectricBxDF,
                            HairBxDF, MeasuredBxDF, ConductorBxDF, NormalizedFresnelBxDF
+#if defined(PBRT_WITH_PRINCIPLED)
+                           ,
+                           PrincipledHairBxDF
+#endif
 #if defined(PBRT_WITH_UNDERWATER)
                            ,
                            WaterSurfaceBxDF

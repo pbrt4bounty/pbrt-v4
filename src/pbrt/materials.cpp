@@ -183,6 +183,73 @@ HairMaterial *HairMaterial::Create(const TextureParameterDictionary &parameters,
                                           beta_m, beta_n, alpha);
 }
 
+#if defined(PBRT_WITH_PRINCIPLED)
+// PrincipledHairMaterial Method Definitions
+std::string PrincipledHairMaterial::ToString() const {
+    return StringPrintf(
+        "[ PrincipledHairMaterial sigma_a: %s color: %s eumelanin: %s pheomelanin: %s "
+        "eta: %s roughness: %s radial_roughness: %s aspect_ratio: %s reflection: %s "
+        "transmission: %s secondary_reflection: %s ]",
+        sigma_a, color, eumelanin, pheomelanin, eta, roughness, radial_roughness,
+        aspect_ratio, reflection, transmission, secondary_reflection);
+}
+
+PrincipledHairMaterial *PrincipledHairMaterial::Create(
+    const TextureParameterDictionary &parameters, const FileLoc *loc, Allocator alloc) {
+    SpectrumTexture sigma_a =
+        parameters.GetSpectrumTextureOrNull("sigma_a", SpectrumType::Unbounded, alloc);
+    SpectrumTexture reflectance =
+        parameters.GetSpectrumTextureOrNull("reflectance", SpectrumType::Albedo, alloc);
+    if (!reflectance)
+        reflectance = parameters.GetSpectrumTextureOrNull("color", SpectrumType::Albedo, alloc);
+    FloatTexture eumelanin = parameters.GetFloatTextureOrNull("eumelanin", alloc);
+    FloatTexture pheomelanin = parameters.GetFloatTextureOrNull("pheomelanin", alloc);
+    if (sigma_a) {
+        if (reflectance)
+            Warning(loc, R"(Ignoring "reflectance" parameter since "sigma_a" was provided.)");
+        if (eumelanin)
+            Warning(loc, "Ignoring \"eumelanin\" parameter since \"sigma_a\" was "
+                          "provided.");
+        if (pheomelanin)
+            Warning(loc, "Ignoring \"pheomelanin\" parameter since \"sigma_a\" was "
+                          "provided.");
+    } else if (reflectance) {
+        if (sigma_a)
+            Warning(loc, R"(Ignoring "sigma_a" parameter since "reflectance" was provided.)");
+        if (eumelanin)
+            Warning(loc, "Ignoring \"eumelanin\" parameter since \"reflectance\" was "
+                          "provided.");
+        if (pheomelanin)
+            Warning(loc, "Ignoring \"pheomelanin\" parameter since \"reflectance\" was "
+                          "provided.");
+    } else if (eumelanin || pheomelanin) {
+        if (sigma_a)
+            Warning(loc, "Ignoring \"sigma_a\" parameter since "
+                          "\"eumelanin\"/\"pheomelanin\" was provided.");
+        if (reflectance)
+            Warning(loc, "Ignoring \"reflectance\" parameter since "
+                          "\"eumelanin\"/\"pheomelanin\" was provided.");
+    } else {
+        // Default: brown-ish hair.
+        sigma_a = alloc.new_object<SpectrumConstantTexture>(
+            alloc.new_object<RGBUnboundedSpectrum>(
+                HairBxDF::SigmaAFromConcentration(1.3, 0.)));
+    }
+
+    FloatTexture eta = parameters.GetFloatTexture("eta", 1.55f, alloc);
+    FloatTexture roughness = parameters.GetFloatTexture("roughness", 0.3f, alloc);
+    FloatTexture radial_roughness = parameters.GetFloatTexture("radial_roughness", 0.3f, alloc);
+    FloatTexture aspect_ratio = parameters.GetFloatTexture("aspect_ratio", 1.0f, alloc);
+    FloatTexture reflection = parameters.GetFloatTexture("reflection", 0.5f, alloc);
+    FloatTexture transmission = parameters.GetFloatTexture("transmission", 0.5f, alloc);
+    FloatTexture secondary_reflection = parameters.GetFloatTexture("secondary_reflection", 0.0f, alloc);
+
+    return alloc.new_object<PrincipledHairMaterial>(
+        sigma_a, reflectance, eumelanin, pheomelanin, eta, roughness, radial_roughness,
+        aspect_ratio, reflection, transmission, secondary_reflection);
+}
+#endif
+
 // DiffuseMaterial Method Definitions
 std::string DiffuseMaterial::ToString() const {
     return StringPrintf(
@@ -729,6 +796,10 @@ Material Material::Create(const std::string &name,
 #if defined(PBRT_WITH_DISNEY)
     else if (name == "disney")
         material = DisneyMaterial::Create(parameters, normalMap, loc, alloc);
+#endif
+#if defined(PBRT_WITH_PRINCIPLED)
+    else if (name == "principledhair")
+        material = PrincipledHairMaterial::Create(parameters, loc, alloc);
 #endif
     else
         ErrorExit(loc, "%s: material type unknown.", name);

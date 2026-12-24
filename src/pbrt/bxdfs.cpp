@@ -578,6 +578,176 @@ std::string HairBxDF::ToString() const {
         eta, beta_m, beta_n, v[0], s, sigma_a);
 }
 
+#if defined(PBRT_WITH_PRINCIPLED)
+// PrincipledHairBxDF Method Definitions
+PBRT_CPU_GPU PrincipledHairBxDF::PrincipledHairBxDF(
+    Float h, Float eta, const SampledSpectrum &sigma_a, Float roughness,
+    Float radial_roughness, Float aspect_ratio, Float reflection, Float transmission,
+    Float secondary_reflection)
+    : h(h), eta(eta), sigma_a(sigma_a), roughness(roughness),
+      radial_roughness(radial_roughness), aspect_ratio(aspect_ratio),
+      reflection(reflection), transmission(transmission),
+      secondary_reflection(secondary_reflection) {
+    CHECK(h >= -1 && h <= 1);
+    CHECK(eta > 0);
+    CHECK(roughness >= 0 && roughness <= 1);
+    CHECK(radial_roughness >= 0 && radial_roughness <= 1);
+    CHECK(aspect_ratio > 0);
+    CHECK(reflection >= 0 && reflection <= 1);
+    CHECK(transmission >= 0 && transmission <= 1);
+    CHECK(secondary_reflection >= 0 && secondary_reflection <= 1);
+
+    // Normalize user weights (relative only; Fresnel / attenuation is
+    // applied dynamically in f/PDF/Sample_f).
+    Float sum = reflection + transmission + secondary_reflection;
+    if (sum == 0) {
+        reflection = 1;
+        transmission = 0;
+        secondary_reflection = 0;
+        sum = 1;
+    } else {
+        reflection /= sum;
+        transmission /= sum;
+        secondary_reflection /= sum;
+    }
+
+    // Axial variance: v ~ roughness^2, floored to keep Mp well-defined.
+    v = std::max(Sqr(roughness), 1e-2f);
+    // Radial logistic width: linear in radial_roughness, floored for s=0.
+    s = std::max(radial_roughness * (Pi / 2.0f), 1e-3f);
+}
+
+PBRT_CPU_GPU SampledSpectrum PrincipledHairBxDF::f(Vector3f wo, Vector3f wi,
+                                                   TransportMode mode) const {
+    // Compute hair coordinate system terms related to _wo_
+    Float sinTheta_o = wo.x;
+    Float cosTheta_o = SafeSqrt(1 - Sqr(sinTheta_o));
+    Float phi_o = std::atan2(wo.z, wo.y);
+
+    // Compute hair coordinate system terms related to _wi_
+    Float sinTheta_i = wi.x;
+    Float cosTheta_i = SafeSqrt(1 - Sqr(sinTheta_i));
+    Float phi_i = std::atan2(wi.z, wi.y);
+
+    Float gamma_o, gamma_t;
+    SampledSpectrum T;
+    ComputeGammaT(sinTheta_o, cosTheta_o, gamma_o, gamma_t, T);
+
+    pstd::array<SampledSpectrum, pMax> c =
+        ComputeLobeWeights(cosTheta_o, BxDFReflTransFlags::All);
+    Float sumC = c[0].Average() + c[1].Average() + c[2].Average();
+    if (sumC == 0)
+        return SampledSpectrum(0.);
+
+    SampledSpectrum fsum(0.);
+    Float phi = phi_i - phi_o;
+    for (int p = 0; p < pMax; ++p) {
+        SampledSpectrum atten = (p == 0) ? SampledSpectrum(1.) : (p == 1) ? T : T * T;
+        fsum += Mp(cosTheta_i, cosTheta_o, sinTheta_i, sinTheta_o, v) * c[p] * atten *
+                Np(phi, p, s, gamma_o, gamma_t);
+    }
+    fsum /= sumC;
+    if (AbsCosTheta(wi) > 0)
+        fsum /= AbsCosTheta(wi);
+    DCHECK(!IsInf(fsum.Average()) && !IsNaN(fsum.Average()));
+    return fsum;
+}
+
+PBRT_CPU_GPU pstd::optional<BSDFSample> PrincipledHairBxDF::Sample_f(
+    Vector3f wo, Float uc, Point2f u, TransportMode mode,
+    BxDFReflTransFlags sampleFlags) const {
+    // Compute hair coordinate system terms related to _wo_
+    Float sinTheta_o = wo.x;
+    Float cosTheta_o = SafeSqrt(1 - Sqr(sinTheta_o));
+    Float phi_o = std::atan2(wo.z, wo.y);
+
+    Float gamma_o, gamma_t;
+    SampledSpectrum T;
+    ComputeGammaT(sinTheta_o, cosTheta_o, gamma_o, gamma_t, T);
+
+    pstd::array<SampledSpectrum, pMax> c =
+        ComputeLobeWeights(cosTheta_o, sampleFlags);
+    Float sumC = c[0].Average() + c[1].Average() + c[2].Average();
+    if (sumC == 0)
+        return {};
+
+    pstd::array<Float, pMax> weights;
+    for (int i = 0; i < pMax; ++i)
+        weights[i] = c[i].Average() / sumC;
+    int p = SampleDiscrete(weights, uc, nullptr, &uc);
+
+    // Sample $M_p$ to compute $\theta_i$
+    Float cosTheta = 1 + v * std::log(std::max<Float>(u[0], 1e-5) +
+                                       (1 - u[0]) * FastExp(-2 / v));
+    Float sinTheta = SafeSqrt(1 - Sqr(cosTheta));
+    Float cosPhi = std::cos(2 * Pi * u[1]);
+    Float sinTheta_i = -cosTheta * sinTheta_o + sinTheta * cosPhi * cosTheta_o;
+    Float cosTheta_i = SafeSqrt(1 - Sqr(sinTheta_i));
+
+    // Sample $N_p$ to compute $\Delta\phi$
+    Float dphi = Phi(p, gamma_o, gamma_t) + SampleTrimmedLogistic(uc, s, -Pi, Pi);
+
+    // Compute _wi_ from sampled hair scattering angles
+    Float phi_i = phi_o + dphi;
+    Vector3f wi(sinTheta_i, cosTheta_i * std::cos(phi_i), cosTheta_i * std::sin(phi_i));
+
+    // Compute PDF for sampled hair scattering direction _wi_
+    Float Tavg = T.Average();
+    Float pdf = 0;
+    for (int i = 0; i < pMax; ++i) {
+        Float atten = (i == 0) ? 1.0f : (i == 1) ? Tavg : Tavg * Tavg;
+        pdf += Mp(cosTheta_i, cosTheta_o, sinTheta_i, sinTheta_o, v) * c[i].Average() *
+               atten * Np(dphi, i, s, gamma_o, gamma_t);
+    }
+    pdf /= sumC;
+
+    return BSDFSample(f(wo, wi, mode), wi, pdf, Flags());
+}
+
+PBRT_CPU_GPU Float PrincipledHairBxDF::PDF(Vector3f wo, Vector3f wi, TransportMode mode,
+                                           BxDFReflTransFlags sampleFlags) const {
+    // Compute hair coordinate system terms related to _wo_
+    Float sinTheta_o = wo.x;
+    Float cosTheta_o = SafeSqrt(1 - Sqr(sinTheta_o));
+    Float phi_o = std::atan2(wo.z, wo.y);
+
+    // Compute hair coordinate system terms related to _wi_
+    Float sinTheta_i = wi.x;
+    Float cosTheta_i = SafeSqrt(1 - Sqr(sinTheta_i));
+    Float phi_i = std::atan2(wi.z, wi.y);
+
+    Float gamma_o, gamma_t;
+    SampledSpectrum T;
+    ComputeGammaT(sinTheta_o, cosTheta_o, gamma_o, gamma_t, T);
+
+    pstd::array<SampledSpectrum, pMax> c =
+        ComputeLobeWeights(cosTheta_o, sampleFlags);
+    Float sumC = c[0].Average() + c[1].Average() + c[2].Average();
+    if (sumC == 0)
+        return 0;
+
+    Float Tavg = T.Average();
+    Float phi = phi_i - phi_o;
+    Float pdf = 0;
+    for (int i = 0; i < pMax; ++i) {
+        Float atten = (i == 0) ? 1.0f : (i == 1) ? Tavg : Tavg * Tavg;
+        pdf += Mp(cosTheta_i, cosTheta_o, sinTheta_i, sinTheta_o, v) * c[i].Average() *
+               atten * Np(phi, i, s, gamma_o, gamma_t);
+    }
+    pdf /= sumC;
+    return pdf;
+}
+
+std::string PrincipledHairBxDF::ToString() const {
+    return StringPrintf(
+        "[ PrincipledHairBxDF h: %f eta: %f sigma_a: %s roughness: %f "
+        "radial_roughness: %f aspect_ratio: %f reflection: %f transmission: %f "
+        "secondary_reflection: %f v: %f s: %f ]",
+        h, eta, sigma_a, roughness, radial_roughness, aspect_ratio, reflection,
+        transmission, secondary_reflection, v, s);
+}
+#endif
+
 // *****************************************************************************
 // Tensor file I/O
 // *****************************************************************************

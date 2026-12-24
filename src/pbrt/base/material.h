@@ -26,6 +26,9 @@ class DielectricMaterial;
 class DiffuseMaterial;
 class DiffuseTransmissionMaterial;
 class HairMaterial;
+#if defined(PBRT_WITH_PRINCIPLED)
+class PrincipledHairMaterial;
+#endif
 class MeasuredMaterial;
 class SubsurfaceMaterial;
 class ThinDielectricMaterial;
@@ -44,6 +47,10 @@ class Material
           CoatedDiffuseMaterial, CoatedConductorMaterial, ConductorMaterial,
           DielectricMaterial, DiffuseMaterial, DiffuseTransmissionMaterial, HairMaterial,
           MeasuredMaterial, SubsurfaceMaterial, ThinDielectricMaterial, MixMaterial
+#if defined(PBRT_WITH_PRINCIPLED)
+          ,
+          PrincipledHairMaterial
+#endif
 #if defined(PBRT_WITH_UNDERWATER)
           ,
           WaterSurfaceMaterial

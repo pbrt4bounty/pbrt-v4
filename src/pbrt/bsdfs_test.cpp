@@ -858,3 +858,148 @@ TEST(Hair, SamplingConsistency) {
             EXPECT_LT(err, 0.05);
         }
 }
+
+#if defined(PBRT_WITH_PRINCIPLED)
+// PrincipledHair Tests
+TEST(PrincipledHair, WhiteFurnaceSampled) {
+    // Pure reflection, pure transmission, 0.5/0.5 mix and secondary lobe
+    // must each give unit energy when sigma_a = 0.
+    const Float lobes[][3] = {{1.0f, 0.0f, 0.0f}, {0.0f, 1.0f, 0.0f},
+                              {0.5f, 0.5f, 0.0f}, {0.0f, 0.0f, 1.0f}};
+    for (int lobe = 0; lobe < 4; ++lobe) {
+        Float reflection = lobes[lobe][0];
+        Float transmission = lobes[lobe][1];
+        Float secondary = lobes[lobe][2];
+        for (Float roughness = 0.1f; roughness < 1.0f; roughness += 0.2f) {
+            for (Float radial_roughness = 0.1f; radial_roughness < 1.0f; radial_roughness += 0.2f) {
+                Float ySum = 0;
+                const int count = 10000;
+                for (int i = 0; i < count; ++i) {
+                    SampledWavelengths lambda =
+                        SampledWavelengths::SampleVisible(RadicalInverse(0, i));
+                    Float h = Clamp(-1 + 2. * RadicalInverse(1, i), -.999999, .999999);
+                    SampledSpectrum sigma_a(0.f);
+                    PrincipledHairBxDF hair(h, 1.55, sigma_a, roughness, radial_roughness,
+                                            1.0f, reflection, transmission, secondary);
+                    Vector3f wo =
+                        SampleUniformSphere({RadicalInverse(2, i), RadicalInverse(3, i)});
+                    Float uc = RadicalInverse(4, i);
+                    Point2f u(RadicalInverse(5, i), RadicalInverse(6, i));
+                    pstd::optional<BSDFSample> bs = hair.Sample_f(
+                        wo, uc, u, TransportMode::Radiance, BxDFReflTransFlags::All);
+                    if (bs) {
+                        SampledSpectrum f = bs->f * AbsCosTheta(bs->wi) / bs->pdf;
+                        ySum += f.y(lambda);
+                    }
+                }
+                Float avg = ySum / count;
+                EXPECT_TRUE(avg >= .99 && avg <= 1.01)
+                    << "reflection " << reflection << " transmission " << transmission
+                    << " secondary " << secondary << " roughness " << roughness
+                    << " radial_roughness " << radial_roughness << ": avg " << avg;
+            }
+        }
+    }
+}
+
+TEST(PrincipledHair, WhiteFurnaceSampledAbsorption) {
+    // With sigma_a > 0 the sampled energy must be <= 1 (attenuation).
+    for (Float roughness : {0.3f, 0.6f}) {
+        Float ySum = 0;
+        const int count = 10000;
+        for (int i = 0; i < count; ++i) {
+            SampledWavelengths lambda =
+                SampledWavelengths::SampleVisible(RadicalInverse(0, i));
+            Float h = Clamp(-1 + 2. * RadicalInverse(1, i), -.999999, .999999);
+            SampledSpectrum sigma_a(0.25f);
+            PrincipledHairBxDF hair(h, 1.55, sigma_a, roughness, 0.3f, 1.0f,
+                                    0.5f, 0.5f, 0.0f);
+            Vector3f wo =
+                SampleUniformSphere({RadicalInverse(2, i), RadicalInverse(3, i)});
+            Float uc = RadicalInverse(4, i);
+            Point2f u(RadicalInverse(5, i), RadicalInverse(6, i));
+            pstd::optional<BSDFSample> bs = hair.Sample_f(
+                wo, uc, u, TransportMode::Radiance, BxDFReflTransFlags::All);
+            if (bs) {
+                SampledSpectrum f = bs->f * AbsCosTheta(bs->wi) / bs->pdf;
+                ySum += f.y(lambda);
+            }
+        }
+        Float avg = ySum / count;
+        EXPECT_LE(avg, 1.01) << "roughness " << roughness << ": avg " << avg;
+    }
+}
+
+TEST(PrincipledHair, SamplingConsistency) {
+    RNG rng;
+    SampledWavelengths lambda = SampledWavelengths::SampleVisible(0.5);
+    for (Float roughness : {0.3f, 0.6f}) {
+        const int count = 64 * 1024;
+        SampledSpectrum sigma_a(.25);
+        Vector3f wo =
+            SampleUniformSphere({rng.Uniform<Float>(), rng.Uniform<Float>()});
+        auto Li = [](const Vector3f &w) { return SampledSpectrum(w.z * w.z); };
+        SampledSpectrum fImportance(0.), fUniform(0.);
+        for (int i = 0; i < count; ++i) {
+            Float h = -1 + 2 * rng.Uniform<Float>();
+            PrincipledHairBxDF hair(h, 1.55, sigma_a, roughness, 0.3f, 1.0f,
+                                    0.5f, 0.5f, 0.0f);
+            Vector3f wi;
+            Float uc = rng.Uniform<Float>();
+            Point2f u = {rng.Uniform<Float>(), rng.Uniform<Float>()};
+            pstd::optional<BSDFSample> bs = hair.Sample_f(
+                wo, uc, u, TransportMode::Radiance, BxDFReflTransFlags::All);
+            if (bs)
+                fImportance +=
+                    bs->f * Li(bs->wi) * AbsCosTheta(bs->wi) / (count * bs->pdf);
+            wi = SampleUniformSphere(u);
+            fUniform += hair.f(wo, wi, TransportMode::Radiance) * Li(wi) *
+                        AbsCosTheta(wi) / (count * UniformSpherePDF());
+        }
+        Float err =
+            std::abs(fImportance.y(lambda) - fUniform.y(lambda)) / fUniform.y(lambda);
+        EXPECT_LT(err, 0.05) << "roughness " << roughness << ": err " << err;
+    }
+}
+
+TEST(PrincipledHair, PDFConsistency) {
+    // PDF(wo, wi) must agree with the density implied by Sample_f:
+    // f * |cos wi| / pdf ~ 1 for sampled wi.
+    RNG rng;
+    for (Float roughness : {0.3f, 0.6f}) {
+        Float h = -1 + 2 * rng.Uniform<Float>();
+        SampledSpectrum sigma_a(0.f);
+        PrincipledHairBxDF hair(h, 1.55, sigma_a, roughness, 0.3f, 1.0f,
+                                0.5f, 0.5f, 0.0f);
+        Vector3f wo =
+            SampleUniformSphere({rng.Uniform<Float>(), rng.Uniform<Float>()});
+        for (int i = 0; i < 1000; ++i) {
+            Float uc = rng.Uniform<Float>();
+            Point2f u(rng.Uniform<Float>(), rng.Uniform<Float>());
+            pstd::optional<BSDFSample> bs = hair.Sample_f(
+                wo, uc, u, TransportMode::Radiance, BxDFReflTransFlags::All);
+            if (bs) {
+                Float pdf = hair.PDF(wo, bs->wi, TransportMode::Radiance,
+                                     BxDFReflTransFlags::All);
+                EXPECT_GT(pdf, 0.f);
+                Float ratio = bs->f.Average() * AbsCosTheta(bs->wi) / pdf;
+                // f and pdf use the same mixture; only the scalar average
+                // of f should match pdf exactly.
+                EXPECT_NEAR(ratio, 1.0f, 1e-3f) << "roughness " << roughness;
+            }
+        }
+    }
+}
+
+TEST(PrincipledHair, Flags) {
+    SampledSpectrum sigma_a(0.f);
+    PrincipledHairBxDF refl(0, 1.55, sigma_a, 0.3, 0.3, 1.0, 1.0, 0.0, 0.0);
+    EXPECT_EQ(refl.Flags(), BxDFFlags::GlossyReflection);
+    PrincipledHairBxDF trans(0, 1.55, sigma_a, 0.3, 0.3, 1.0, 0.0, 1.0, 0.0);
+    EXPECT_EQ(trans.Flags(),
+              BxDFFlags::GlossyReflection | BxDFFlags::Transmission);
+    PrincipledHairBxDF sec(0, 1.55, sigma_a, 0.3, 0.3, 1.0, 0.0, 0.0, 1.0);
+    EXPECT_EQ(sec.Flags(),
+              BxDFFlags::GlossyReflection | BxDFFlags::Transmission);
+}
+#endif
