@@ -404,6 +404,79 @@ extern "C" __global__ void __intersection__quadric() {
 }
 
 ///////////////////////////////////////////////////////////////////////////
+// Native spheres (OPTIX_BUILD_INPUT_TYPE_SPHERES). The GAS stores the
+// baked render-space center and rendered radius; the hit is converted
+// back to object space and reuses Sphere::InteractionFromIntersection.
+
+static __device__ inline SurfaceInteraction getSphereIntersection() {
+    SphereRecord &rec = *((SphereRecord *)optixGetSbtDataPointer());
+
+    // optixGetObjectRayOrigin/Direction are only legal in __intersection__;
+    // in hit programs use the world ray and convert the hit point back
+    // to render space with worldFromInstance.ApplyInverse.
+    Transform worldFromInstance = getWorldFromInstance();
+    Float t = optixGetRayTmax();
+    float3 o = optixGetWorldRayOrigin();
+    float3 d = optixGetWorldRayDirection();
+    Point3f pRender =
+        worldFromInstance.ApplyInverse(Point3f(o.x, o.y, o.z) + t * Vector3f(d.x, d.y, d.z));
+    Point3f pObj = (*rec.objectFromRender)(pRender);
+    Float phi = std::atan2(pObj.y, pObj.x);
+    if (phi < 0)
+        phi += 2 * Pi;
+
+    Vector3f wo = -Vector3f(d.x, d.y, d.z);
+    Float time = optixGetRayTime();
+    wo = worldFromInstance.ApplyInverse(wo);
+
+    SurfaceInteraction intr =
+        rec.sphere->InteractionFromIntersection(QuadricIntersection{t, pObj, phi}, wo, time);
+    return worldFromInstance(intr);
+}
+
+static __forceinline__ __device__ bool alphaKilled(const SphereRecord &rec) {
+    if (!rec.alphaTexture)
+        return false;
+
+    SurfaceInteraction intr = getSphereIntersection();
+    BasicTextureEvaluator eval;
+    Float alpha = eval(rec.alphaTexture, intr);
+    if (alpha >= 1)
+        return false;
+    if (alpha <= 0)
+        return true;
+    float3 o = optixGetWorldRayOrigin();
+    float3 d = optixGetWorldRayDirection();
+    return HashFloat(o, d) > alpha;
+}
+
+extern "C" __global__ void __closesthit__sphere() {
+    const SphereRecord &rec = *(const SphereRecord *)optixGetSbtDataPointer();
+
+    LOG_VERBOSE("closesthit__sphere: t=%f sphere=%p", optixGetRayTmax(), rec.sphere);
+    SurfaceInteraction intr = getSphereIntersection();
+    if (rec.mediumInterface && rec.mediumInterface->IsMediumTransition())
+        intr.mediumInterface = rec.mediumInterface;
+    intr.material = rec.material;
+    if (rec.areaLight)
+        intr.areaLight = rec.areaLight;
+
+    ProcessClosestIntersection(intr);
+}
+
+extern "C" __global__ void __anyhit__sphere() {
+    const SphereRecord &rec = *(const SphereRecord *)optixGetSbtDataPointer();
+    if (alphaKilled(rec))
+        optixIgnoreIntersection();
+}
+
+extern "C" __global__ void __anyhit__shadowSphere() {
+    const SphereRecord &rec = *(const SphereRecord *)optixGetSbtDataPointer();
+    if (alphaKilled(rec))
+        optixIgnoreIntersection();
+}
+
+///////////////////////////////////////////////////////////////////////////
 // Bilinear patches
 
 static __forceinline__ __device__ SurfaceInteraction
@@ -698,6 +771,21 @@ extern "C" __global__ void __closesthit__randomHitQuadric() {
     qi.phi = BitsToFloat(optixGetAttribute_3());
 
     SurfaceInteraction intr = getQuadricIntersection(qi);
+    p->intr = intr;
+
+    if (rec.material == p->material)
+        p->wrs.Add([&] __device__ () { return intr; }, 1.f);
+}
+
+extern "C" __global__ void __closesthit__randomHitSphere() {
+    const SphereRecord &rec = *(const SphereRecord *)optixGetSbtDataPointer();
+
+    RandomHitPayload *p = getPayload<RandomHitPayload>();
+
+    PBRT_DBG("Anyhit sphere for random hit: rec.material %p params.materials %p\n",
+        rec.material.ptr(), p->material.ptr());
+
+    SurfaceInteraction intr = getSphereIntersection();
     p->intr = intr;
 
     if (rec.material == p->material)

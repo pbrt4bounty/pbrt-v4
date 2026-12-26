@@ -59,6 +59,18 @@ struct QuadricRecord {
     MediumInterface *mediumInterface;
 };
 
+// Native OptiX sphere primitive. The GAS stores the baked render-space
+// center and rendered radius; this record only carries the shape (for
+// InteractionFromIntersection) and its object-from-render transform.
+struct SphereRecord {
+    const Sphere *sphere = nullptr;
+    const Transform *objectFromRender = nullptr;
+    Material material;
+    FloatTexture alphaTexture;
+    Light areaLight;
+    MediumInterface *mediumInterface;
+};
+
 struct CurveRecord {
     Material material;
     MediumInterface *mediumInterface;
