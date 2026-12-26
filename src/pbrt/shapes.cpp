@@ -1428,7 +1428,9 @@ pstd::vector<Shape> Shape::Create(
     const std::map<std::string, FloatTexture> &floatTextures, const FileLoc *loc,
     Allocator alloc) {
     pstd::vector<Shape> shapes(alloc);
-    if (name == "sphere") {
+    // "optixsphere" is an alias for "sphere" (opt-in name for the native
+    // OptiX sphere primitive; resolves to the same pbrt Sphere shape).
+    if (name == "sphere" || name == "optixsphere") {
         shapes = {Sphere::Create(renderFromObject, objectFromRender, reverseOrientation,
                                  parameters, loc, alloc)};
         ++nSpheres;

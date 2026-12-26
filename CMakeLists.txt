@@ -144,6 +144,14 @@ if(PBRT_WITH_DISNEY)
   list (APPEND PBRT_DEFINITIONS "PBRT_WITH_DISNEY")
 endif()
 
+###########################################################################
+# Principled Hair..
+option(PBRT_WITH_PRINCIPLED "Build PBRT with PrincipledHair shader support." OFF)
+
+if(PBRT_WITH_PRINCIPLED)
+  list (APPEND PBRT_DEFINITIONS "PBRT_WITH_PRINCIPLED")
+endif()
+
 #######################################
 # OSL..
 option(PBRT_WITH_OSL "Build PBRT with experimental OSL support." OFF)

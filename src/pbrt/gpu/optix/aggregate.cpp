@@ -91,6 +91,7 @@ struct __align__(OPTIX_SBT_RECORD_ALIGNMENT) OptiXAggregate::HitgroupRecord {
         BilinearMeshRecord bilinearRec;
         QuadricRecord quadricRec;
         CurveRecord curveRec;
+        SphereRecord sphereRec;
     };
 };
 
@@ -156,7 +157,15 @@ OptixTraversableHandle OptiXAggregate::buildOptixBVH(
     CUDA_CHECK(cudaMemcpyAsync(&compactedSize, compactedSizePtr, sizeof(uint64_t),
                                cudaMemcpyDeviceToHost, buildStream));
     CUDA_CHECK(cudaStreamSynchronize(buildStream));
-
+    /*
+    LOG_VERBOSE("buildOptixBVH: compactedSize=%llu outputSizeInBytes=%llu "
+                "numBuildInputs=%zu -> %s",
+                (unsigned long long)compactedSize,
+                (unsigned long long)blasBufferSizes.outputSizeInBytes,
+                buildInputs.size(),
+                compactedSize < blasBufferSizes.outputSizeInBytes ? "compacting"
+                                                                  : "no compaction");
+    */
     if (compactedSize >= blasBufferSizes.outputSizeInBytes) {
         // No need to compact...
         gpuBVHBytes += blasBufferSizes.outputSizeInBytes;
@@ -1018,6 +1027,196 @@ OptiXAggregate::BVH OptiXAggregate::buildBVHForBLPs(
     return bvh;
 }
 
+// True when an "optixsphere" shape is complete (no z/phi clipping) and its
+// renderFromObject transform scales uniformly; then it can use the
+// native sphere primitive. The scale is the rendered radius factor.
+static bool IsNativeSphere(const ShapeSceneEntity &s, Float &scale) {
+    if (s.name != "optixsphere" || !s.renderFromObject) {
+        //LOG_VERBOSE("IsNativeSphere: %s rejected (renderFromObject=%p)", s.name, s.renderFromObject);
+        return false;
+    }
+
+    Float radius = s.parameters.GetOneFloat("radius", 1.f);
+    Float zmin = s.parameters.GetOneFloat("zmin", -radius);
+    Float zmax = s.parameters.GetOneFloat("zmax", radius);
+    Float phimax = s.parameters.GetOneFloat("phimax", 360.f);
+    if (radius <= 0 || zmin > -radius + 1e-6f || zmax < radius - 1e-6f ||
+        phimax < 360.f - 1e-6f) {
+        LOG_VERBOSE("IsNativeSphere: %s rejected (radius=%f zmin=%f zmax=%f phimax=%f)",
+                    s.name, radius, zmin, zmax, phimax);
+        return false;
+    }
+
+    Float la = Length((*s.renderFromObject)(Vector3f(1, 0, 0)));
+    Float lb = Length((*s.renderFromObject)(Vector3f(0, 1, 0)));
+    Float lc = Length((*s.renderFromObject)(Vector3f(0, 0, 1)));
+    if (la <= 0 || std::abs(la - lb) > 1e-3f * la || std::abs(la - lc) > 1e-3f * la) {
+        LOG_VERBOSE("IsNativeSphere: %s rejected (non-uniform scale la=%f lb=%f lc=%f)",
+                    s.name, la, lb, lc);
+        return false;
+    }
+
+    scale = la;
+    return true;
+}
+
+OptiXAggregate::BVH OptiXAggregate::buildBVHForSpheres(
+    const std::vector<ShapeSceneEntity> &shapes, OptixDeviceContext optixContext,
+    const OptixProgramGroup &intersectPG, const OptixProgramGroup &shadowPG,
+    const OptixProgramGroup &randomHitPG,
+    const std::map<std::string, FloatTexture> &floatTextures,
+    const std::map<std::string, Material> &namedMaterials,
+    const std::vector<Material> &materials, const std::map<std::string, Medium> &media,
+    const std::map<int, pstd::vector<Light> *> &shapeIndexToAreaLights,
+    ThreadLocal<Allocator> &threadAllocators,
+    ThreadLocal<cudaStream_t> &threadCUDAStreams) {
+    int nSpheres = 0;
+    for (const auto &s : shapes) {
+        Float scale;
+        if (IsNativeSphere(s, scale))
+            ++nSpheres;
+    }
+    //LOG_VERBOSE("buildBVHForSpheres: nSpheres=%d (shapes=%zu)", nSpheres, shapes.size());
+    if (nSpheres == 0)
+        return {};
+
+    Allocator alloc = threadAllocators.Get();
+    BVH bvh(nSpheres);
+    std::vector<Point3f> centers;
+    std::vector<Float> radii;
+    // Per-sphere arrays are packed as shapes are accepted below (a candidate
+    // can still be skipped if Shape::Create fails), so they are appended with
+    // push_back instead of pre-filled.
+    std::vector<uint32_t> flags;
+    std::vector<uint32_t> sbtOffsets;
+
+    Point3f *deviceCenters;
+    Float *deviceRadii;
+    uint32_t *deviceSbtOffsets;
+    CUDA_CHECK(cudaMalloc(&deviceCenters, sizeof(Point3f) * nSpheres));
+    CUDA_CHECK(cudaMalloc(&deviceRadii, sizeof(Float) * nSpheres));
+    CUDA_CHECK(cudaMalloc(&deviceSbtOffsets, sizeof(uint32_t) * nSpheres));
+    std::vector<CUdeviceptr> vertexDevicePtrs(1), radiusDevicePtrs(1);
+    vertexDevicePtrs[0] = CUdeviceptr(deviceCenters);
+    radiusDevicePtrs[0] = CUdeviceptr(deviceRadii);
+
+    int sphereIndex = 0;
+    for (size_t shapeIndex = 0; shapeIndex < shapes.size(); ++shapeIndex) {
+        const auto &s = shapes[shapeIndex];
+        Float scale;
+        if (!IsNativeSphere(s, scale)){
+            continue;
+        }
+
+        pstd::vector<Shape> shapeVec = Shape::Create(
+            s.name, s.renderFromObject, s.objectFromRender, s.reverseOrientation,
+            s.parameters, floatTextures, &s.loc, alloc);
+        if (shapeVec.empty()) {
+            Warning(&s.loc, "optixsphere: Shape::Create failed; skipping this sphere.");
+            continue;
+        }
+        CHECK_EQ(1, shapeVec.size());
+        const Sphere *sphere = shapeVec[0].CastOrNullptr<Sphere>();
+        CHECK(sphere != nullptr);
+
+        Float radius = s.parameters.GetOneFloat("radius", 1.f);
+        Point3f center = (*s.renderFromObject)(Point3f(0, 0, 0));
+        centers.push_back(center);
+        radii.push_back(radius * scale);
+        //LOG_VERBOSE("buildBVHForSpheres: %s center=(%f,%f,%f) radius=%f scale=%f renderedRadius=%f",
+        //            s.name, center.x, center.y, center.z, radius, scale, radius * scale);
+        bvh.bounds = Union(bvh.bounds, shapeVec[0].Bounds());
+
+        Material material = getMaterial(s, namedMaterials, materials);
+        FloatTexture alphaTexture = getAlphaTexture(s, floatTextures, alloc);
+        flags.push_back(alphaTexture ? OPTIX_GEOMETRY_FLAG_NONE
+                                     : OPTIX_GEOMETRY_FLAG_DISABLE_ANYHIT);
+        sbtOffsets.push_back(static_cast<uint32_t>(sphereIndex));
+        s.parameters.ReportUnused();
+
+        HitgroupRecord hgRecord;
+        OPTIX_CHECK(optixSbtRecordPackHeader(intersectPG, &hgRecord));
+        hgRecord.sphereRec.sphere = sphere;
+        hgRecord.sphereRec.objectFromRender = s.objectFromRender;
+        hgRecord.sphereRec.material = material;
+        hgRecord.sphereRec.alphaTexture = alphaTexture;
+        hgRecord.sphereRec.areaLight = nullptr;
+        if (s.lightIndex != -1) {
+            if (!material)
+                Warning(&s.loc, "Ignoring area light specification for shape with "
+                                "\"interface\" material.");
+            else {
+                auto iter = shapeIndexToAreaLights.find(shapeIndex);
+                CHECK(iter != shapeIndexToAreaLights.end());
+                CHECK_EQ(iter->second->size(), 1);
+                hgRecord.sphereRec.areaLight = (*iter->second)[0];
+            }
+        }
+        hgRecord.sphereRec.mediumInterface = getMediumInterface(s, media, alloc);
+        bvh.intersectHGRecords[sphereIndex] = hgRecord;
+
+        OPTIX_CHECK(optixSbtRecordPackHeader(randomHitPG, &hgRecord));
+        bvh.randomHitHGRecords[sphereIndex] = hgRecord;
+        OPTIX_CHECK(optixSbtRecordPackHeader(shadowPG, &hgRecord));
+        bvh.shadowHGRecords[sphereIndex] = hgRecord;
+
+        ++sphereIndex;
+    }
+    // Shape::Create may have failed for some candidates above, so compact to
+    // the spheres actually built instead of aborting on a mismatch (same
+    // pattern as the curve build fix, docs/optix_review.md step 2). The
+    // device buffers were allocated for nSpheres; only the packed prefix is
+    // used, which is fine (over-allocation).
+    if (sphereIndex == 0) {
+        // Nothing built: free the buffers and return an empty GAS, like the
+        // nSpheres == 0 early return above.
+        CUDA_CHECK(cudaFree(deviceCenters));
+        CUDA_CHECK(cudaFree(deviceRadii));
+        CUDA_CHECK(cudaFree(deviceSbtOffsets));
+        return {};
+    }
+    CHECK_LE(sphereIndex, nSpheres);
+    bvh.intersectHGRecords.resize(sphereIndex);
+    bvh.shadowHGRecords.resize(sphereIndex);
+    bvh.randomHitHGRecords.resize(sphereIndex);
+
+    CUDA_CHECK(cudaMemcpyAsync(deviceCenters, centers.data(),
+                               centers.size() * sizeof(Point3f),
+                               cudaMemcpyHostToDevice, threadCUDAStreams.Get()));
+    CUDA_CHECK(cudaMemcpyAsync(deviceRadii, radii.data(), radii.size() * sizeof(Float),
+                               cudaMemcpyHostToDevice, threadCUDAStreams.Get()));
+    CUDA_CHECK(cudaMemcpyAsync(deviceSbtOffsets, sbtOffsets.data(),
+                               sbtOffsets.size() * sizeof(uint32_t),
+                               cudaMemcpyHostToDevice, threadCUDAStreams.Get()));
+
+    OptixBuildInput input = {};
+    input.type = OPTIX_BUILD_INPUT_TYPE_SPHERES;
+    input.sphereArray.vertexStrideInBytes = sizeof(Point3f);
+    input.sphereArray.vertexBuffers = &vertexDevicePtrs[0];
+    input.sphereArray.numVertices = static_cast<unsigned int>(sphereIndex);
+    input.sphereArray.radiusStrideInBytes = sizeof(Float);
+    input.sphereArray.radiusBuffers = &radiusDevicePtrs[0];
+    input.sphereArray.singleRadius = 0;
+    input.sphereArray.flags = &flags[0];
+    input.sphereArray.numSbtRecords = static_cast<unsigned int>(sphereIndex);
+    input.sphereArray.sbtIndexOffsetBuffer = CUdeviceptr(deviceSbtOffsets);
+    input.sphereArray.sbtIndexOffsetSizeInBytes = sizeof(uint32_t);
+    input.sphereArray.sbtIndexOffsetStrideInBytes = sizeof(uint32_t);
+    input.sphereArray.primitiveIndexOffset = 0;
+
+    std::vector<OptixBuildInput> optixBuildInputs(1, input);
+    bvh.traversableHandle =
+        buildOptixBVH(optixContext, optixBuildInputs, threadCUDAStreams);
+
+    // The build inputs are only needed until the GAS is built; free them
+    // here, as buildBVHForQuadrics does with its AABB buffer.
+    CUDA_CHECK(cudaFree(deviceCenters));
+    CUDA_CHECK(cudaFree(deviceRadii));
+    CUDA_CHECK(cudaFree(deviceSbtOffsets));
+
+    return bvh;
+}
+
 OptiXAggregate::BVH OptiXAggregate::buildBVHForQuadrics(
     const std::vector<ShapeSceneEntity> &shapes, OptixDeviceContext optixContext,
     const OptixProgramGroup &intersectPG, const OptixProgramGroup &shadowPG,
@@ -1031,8 +1230,13 @@ OptiXAggregate::BVH OptiXAggregate::buildBVHForQuadrics(
     int nQuadrics = 0;
     for (size_t shapeIndex = 0; shapeIndex < shapes.size(); ++shapeIndex) {
         const auto &s = shapes[shapeIndex];
-        if (s.name == "sphere" || s.name == "cylinder" || s.name == "disk")
+        if ((s.name == "sphere" || s.name == "cylinder" || s.name == "disk" ||
+             s.name == "optixsphere")) {
+            Float scale;
+            if (s.name == "optixsphere" && IsNativeSphere(s, scale))
+                continue;  // handled by buildBVHForSpheres
             ++nQuadrics;
+        }
     }
 
     if (nQuadrics == 0)
@@ -1050,8 +1254,17 @@ OptiXAggregate::BVH OptiXAggregate::buildBVHForQuadrics(
     int quadricIndex = 0;
     for (size_t shapeIndex = 0; shapeIndex < shapes.size(); ++shapeIndex) {
         const auto &s = shapes[shapeIndex];
-        if (s.name != "sphere" && s.name != "cylinder" && s.name != "disk")
+        if (s.name != "sphere" && s.name != "cylinder" && s.name != "disk" &&
+            s.name != "optixsphere")
             continue;
+        if (s.name == "optixsphere") {
+            Float scale;
+            if (IsNativeSphere(s, scale))
+                continue;  // handled by buildBVHForSpheres
+            Warning(&s.loc,
+                    "optixsphere: not eligible for the native sphere primitive "
+                    "(clipped or non-uniform scale); using the quadric path.");
+        }
 
         pstd::vector<Shape> shapes = Shape::Create(
             s.name, s.renderFromObject, s.objectFromRender, s.reverseOrientation,
@@ -1419,6 +1632,7 @@ OptixPipelineCompileOptions OptiXAggregate::getPipelineCompileOptions() {
     // optixHair sample.
     pipelineCompileOptions.usesPrimitiveTypeFlags =
         OPTIX_PRIMITIVE_TYPE_FLAGS_TRIANGLE |
+        OPTIX_PRIMITIVE_TYPE_FLAGS_SPHERE |
         OPTIX_PRIMITIVE_TYPE_FLAGS_CUSTOM |
         // Deactivated for now (future expansion): quadratic B-spline module
         // is commented out; only cubic primitives are emitted.
@@ -1566,12 +1780,13 @@ OptixProgramGroup OptiXAggregate::createIntersectionPG(const char *closest,
     return pg;
 }
 
-// Creates a hit group program group for native curve primitives: the closest
-// hit and any hit programs come from optixModule, but the intersection program
-// is the builtin module for cubic B-spline curves (entryFunctionNameIS left
-// null), following the OptiX SDK optixHair sample.
-OptixProgramGroup OptiXAggregate::createBuiltinISHitGroupPG(const char *closest,
-                                                             const char *any) const {
+// Creates a hit group program group for native primitives with builtin
+// intersection (optixcurve: cubic B-splines; optixsphere: spheres): the
+// closest hit and any hit programs come from optixModule, but the
+// intersection program is the given builtin module (entryFunctionNameIS
+// left null), following the OptiX SDK optixHair/optixSphere samples.
+OptixProgramGroup OptiXAggregate::createBuiltinISHitGroupPG(
+    const char *closest, const char *any, OptixModule isModule) const {
     OptixProgramGroupOptions pgOptions = {};
     OptixProgramGroupDesc desc = {};
     desc.kind = OPTIX_PROGRAM_GROUP_KIND_HITGROUP;
@@ -1584,7 +1799,7 @@ OptixProgramGroup OptiXAggregate::createBuiltinISHitGroupPG(const char *closest,
         desc.hitgroup.moduleAH = optixModule;
         desc.hitgroup.entryFunctionNameAH = any;
     }
-    desc.hitgroup.moduleIS = builtinISModuleCubic;
+    desc.hitgroup.moduleIS = isModule;
 
     char log[4096];
     size_t logSize = sizeof(log);
@@ -1667,6 +1882,11 @@ OptiXAggregate::OptiXAggregate(
     //     createBuiltinISModule(optixContext, OPTIX_PRIMITIVE_TYPE_ROUND_QUADRATIC_BSPLINE);
     builtinISModuleCubic =
         createBuiltinISModule(optixContext, OPTIX_PRIMITIVE_TYPE_ROUND_CUBIC_BSPLINE);
+    // Builtin intersection module for native spheres ("optixsphere"), as in
+    // the OptiX SDK sample: without it the sphere GAS has no intersection
+    // program and no sphere hit is ever reported.
+    builtinISModuleSphere =
+        createBuiltinISModule(optixContext, OPTIX_PRIMITIVE_TYPE_SPHERE);
 
     // Optix program groups...
     char log[4096];
@@ -1680,6 +1900,8 @@ OptiXAggregate::OptiXAggregate(
         "__closesthit__bilinearPatch", nullptr, "__intersection__bilinearPatch");
     OptixProgramGroup hitPGQuadric =
         createIntersectionPG("__closesthit__quadric", nullptr, "__intersection__quadric");
+    OptixProgramGroup hitPGSphere = createBuiltinISHitGroupPG(
+        "__closesthit__sphere", "__anyhit__sphere", builtinISModuleSphere);
 
     OptixProgramGroup raygenPGShadow = createRaygenPG("__raygen__shadow");
     OptixProgramGroup missPGShadow = createMissPG("__miss__shadow");
@@ -1693,6 +1915,8 @@ OptiXAggregate::OptiXAggregate(
         nullptr, "__anyhit__shadowBilinearPatch", "__intersection__bilinearPatch");
     OptixProgramGroup anyhitPGShadowQuadric = createIntersectionPG(
         nullptr, "__anyhit__shadowQuadric", "__intersection__quadric");
+    OptixProgramGroup anyhitPGShadowSphere = createBuiltinISHitGroupPG(
+        nullptr, "__anyhit__shadowSphere", builtinISModuleSphere);
 
     OptixProgramGroup raygenPGRandomHit = createRaygenPG("__raygen__randomHit");
     OptixProgramGroup hitPGRandomHitTriangle =
@@ -1701,27 +1925,31 @@ OptiXAggregate::OptiXAggregate(
         "__closesthit__randomHitBilinearPatch", nullptr, "__intersection__bilinearPatch");
     OptixProgramGroup hitPGRandomHitQuadric = createIntersectionPG(
         "__closesthit__randomHitQuadric", nullptr, "__intersection__quadric");
+    OptixProgramGroup hitPGRandomHitSphere = createBuiltinISHitGroupPG(
+        "__closesthit__randomHitSphere", nullptr, builtinISModuleSphere);
 
     // Hit groups for native curve primitives ("optixcurve"): the intersection
     // program is the builtin cubic B-spline module (stage 5).
-    OptixProgramGroup hitPGCurve =
-        createBuiltinISHitGroupPG("__closesthit__curve", nullptr);
-    OptixProgramGroup anyhitPGShadowCurve =
-        createBuiltinISHitGroupPG(nullptr, "__anyhit__shadowCurve");
-    OptixProgramGroup hitPGRandomHitCurve =
-        createBuiltinISHitGroupPG("__closesthit__randomHitCurve", nullptr);
+    OptixProgramGroup hitPGCurve = createBuiltinISHitGroupPG(
+        "__closesthit__curve", nullptr, builtinISModuleCubic);
+    OptixProgramGroup anyhitPGShadowCurve = createBuiltinISHitGroupPG(
+        nullptr, "__anyhit__shadowCurve", builtinISModuleCubic);
+    OptixProgramGroup hitPGRandomHitCurve = createBuiltinISHitGroupPG(
+        "__closesthit__randomHitCurve", nullptr, builtinISModuleCubic);
 
     // Optix pipeline...
     OptixProgramGroup allPGs[] = {raygenPGClosest,
                                   missPGNoOp,
                                   hitPGTriangle,
                                   hitPGBilinearPatch,
+                                  hitPGSphere,
                                   hitPGQuadric,
                                   hitPGCurve,
                                   raygenPGShadow,
                                   missPGShadow,
                                   anyhitPGShadowTriangle,
                                   anyhitPGShadowBilinearPatch,
+                                  anyhitPGShadowSphere,
                                   anyhitPGShadowQuadric,
                                   anyhitPGShadowCurve,
                                   raygenPGShadowTr,
@@ -1729,6 +1957,7 @@ OptiXAggregate::OptiXAggregate(
                                   raygenPGRandomHit,
                                   hitPGRandomHitTriangle,
                                   hitPGRandomHitBilinearPatch,
+                                  hitPGRandomHitSphere,
                                   hitPGRandomHitQuadric,
                                   hitPGRandomHitCurve};
 
@@ -1818,7 +2047,8 @@ OptiXAggregate::OptiXAggregate(
     // Build top-level acceleration structures for non-instanced shapes
     LOG_VERBOSE("Starting to create shapes and acceleration structures");
     for (const auto &shape : scene.shapes)
-        if (shape.name != "sphere" && shape.name != "cylinder" && shape.name != "disk" &&
+        if (shape.name != "sphere" && shape.name != "optixsphere" &&
+            shape.name != "cylinder" && shape.name != "disk" &&
             shape.name != "trianglemesh" && shape.name != "plymesh" &&
             shape.name != "loopsubdiv" && shape.name != "bilinearmesh" &&
             shape.name != "curve" && shape.name != "optixcurve")
@@ -1862,6 +2092,18 @@ OptiXAggregate::OptiXAggregate(
         return new GAS{std::move(quadricBVH), quadricSBTOffset};
     });
 
+    AsyncJob<GAS *> *sphereJob = RunAsync([&]() {
+        BVH sphereBVH = buildBVHForSpheres(
+            scene.shapes, optixContext, hitPGSphere, anyhitPGShadowSphere,
+            hitPGRandomHitSphere, textures.floatTextures, namedMaterials, materials,
+            media, shapeIndexToAreaLights, threadAllocators, threadCUDAStreams);
+        int sphereSBTOffset = addHGRecords(sphereBVH);
+        //LOG_VERBOSE("sphereJob: traversableHandle=%llu sbtOffset=%d",
+        //            static_cast<unsigned long long>(sphereBVH.traversableHandle),
+        //            sphereSBTOffset);
+        return new GAS{std::move(sphereBVH), sphereSBTOffset};
+    });
+
     // Build the native curve GAS for "optixcurve" shapes (stages 4-5): the
     // builder packs the hit group records, so the GAS joins the top-level IAS
     // like the other geometry types.
@@ -1878,13 +2120,13 @@ OptiXAggregate::OptiXAggregate(
     // Create IASes for instance definitions
     // TODO: better name here...
     struct Instance {
-        OptixTraversableHandle handles[4] = {};
-        int sbtOffsets[4] = {-1, -1, -1, -1};
+        OptixTraversableHandle handles[5] = {};
+        int sbtOffsets[5] = {-1, -1, -1, -1, -1};
         Bounds3f bounds;
 
         int NumValidHandles() const {
             return (handles[0] ? 1 : 0) + (handles[1] ? 1 : 0) + (handles[2] ? 1 : 0) +
-                   (handles[3] ? 1 : 0);
+                   (handles[3] ? 1 : 0) + (handles[4] ? 1 : 0);
         }
     };
 
@@ -1942,6 +2184,16 @@ OptiXAggregate::OptiXAggregate(
             inst.handles[2] = quadricBVH.traversableHandle;
             inst.sbtOffsets[2] = addHGRecords(quadricBVH);
             inst.bounds = Union(inst.bounds, quadricBVH.bounds);
+        }
+
+        BVH sphereBVH = buildBVHForSpheres(
+            def.second->shapes, optixContext, hitPGSphere, anyhitPGShadowSphere,
+            hitPGRandomHitSphere, textures.floatTextures, namedMaterials, materials,
+            media, {}, threadAllocators, threadCUDAStreams);
+        if (sphereBVH.traversableHandle) {
+            inst.handles[4] = sphereBVH.traversableHandle;
+            inst.sbtOffsets[4] = addHGRecords(sphereBVH);
+            inst.bounds = Union(inst.bounds, sphereBVH.bounds);
         }
 
         BVH curveBVH = buildBVHForOptiXCurves(
@@ -2003,9 +2255,12 @@ OptiXAggregate::OptiXAggregate(
     gasInstance.flags =
         OPTIX_INSTANCE_FLAG_NONE;  // TODO: OPTIX_INSTANCE_FLAG_DISABLE_ANYHIT
     LOG_VERBOSE("Starting to consume top-level GAS futures");
-    for (AsyncJob<GAS *> *job : {triJob, blpJob, quadricJob, curveJob}) {
+    for (AsyncJob<GAS *> *job : {triJob, blpJob, quadricJob, sphereJob, curveJob}) {
         GAS *gas = job->GetResult();
         if (gas->bvh.traversableHandle) {
+            //LOG_VERBOSE("IAS: adding GAS handle=%llu sbtOffset=%d",
+            //            static_cast<unsigned long long>(gas->bvh.traversableHandle),
+            //            gas->sbtOffset);
             gasInstance.traversableHandle = gas->bvh.traversableHandle;
             gasInstance.sbtOffset = gas->sbtOffset;
             iasInstances.push_back(gasInstance);
@@ -2055,7 +2310,7 @@ OptiXAggregate::OptiXAggregate(
                 Union(localBounds, (*sceneInstance.renderFromInstance)(in.bounds));
 
             size_t iasOffset = instanceIASOffset[index];
-            for (int i = 0; i < 4; ++i) {
+            for (int i = 0; i < 5; ++i) {
                 if (!in.handles[i])
                     continue;
 

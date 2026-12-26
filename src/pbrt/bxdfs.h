@@ -1702,6 +1702,123 @@ class HairBxDF {
     Float sin2kAlpha[pMax], cos2kAlpha[pMax];
 };
 
+#if defined(PBRT_WITH_PRINCIPLED)
+// PrincipledHairBxDF Definition
+class PrincipledHairBxDF {
+  public:
+    // PrincipledHairBxDF Public Methods
+    PrincipledHairBxDF() = default;
+    PBRT_CPU_GPU
+    PrincipledHairBxDF(Float h, Float eta, const SampledSpectrum &sigma_a, Float roughness,
+                       Float radial_roughness, Float aspect_ratio, Float reflection,
+                       Float transmission, Float secondary_reflection);
+    PBRT_CPU_GPU
+    SampledSpectrum f(Vector3f wo, Vector3f wi, TransportMode mode) const;
+    PBRT_CPU_GPU
+    pstd::optional<BSDFSample> Sample_f(Vector3f wo, Float uc, Point2f u,
+                                         TransportMode mode,
+                                         BxDFReflTransFlags sampleFlags) const;
+    PBRT_CPU_GPU
+    Float PDF(Vector3f wo, Vector3f wi, TransportMode mode,
+              BxDFReflTransFlags sampleFlags) const;
+
+    PBRT_CPU_GPU
+    void Regularize() {}
+
+    PBRT_CPU_GPU
+    static constexpr const char *Name() { return "PrincipledHairBxDF"; }
+    std::string ToString() const;
+
+    PBRT_CPU_GPU
+    BxDFFlags Flags() const {
+        return (transmission > 0 || secondary_reflection > 0)
+                    ? (BxDFFlags::GlossyReflection | BxDFFlags::Transmission)
+                    : BxDFFlags::GlossyReflection;
+    }
+
+  private:
+    // PrincipledHairBxDF Constants
+    static constexpr int pMax = 3;
+
+    // PrincipledHairBxDF Private Methods
+    PBRT_CPU_GPU static Float Mp(Float cosTheta_i, Float cosTheta_o, Float sinTheta_i,
+                                  Float sinTheta_o, Float v) {
+        Float a = cosTheta_i * cosTheta_o / v, b = sinTheta_i * sinTheta_o / v;
+        Float mp = (v <= .1)
+                        ? (FastExp(LogI0(a) - b - 1 / v + 0.6931f + std::log(1 / (2 * v))))
+                        : (FastExp(-b) * I0(a)) / (std::sinh(1 / v) * 2 * v);
+        DCHECK(!IsInf(mp) && !IsNaN(mp));
+        return mp;
+    }
+
+    PBRT_CPU_GPU static inline Float Phi(int p, Float gamma_o, Float gamma_t) {
+        return 2 * p * gamma_t - 2 * gamma_o + p * Pi;
+    }
+
+    PBRT_CPU_GPU static inline Float Np(Float phi, int p, Float s, Float gamma_o,
+                                        Float gamma_t) {
+        Float dphi = phi - Phi(p, gamma_o, gamma_t);
+        // Remap _dphi_ to $[-\pi,\pi]$
+        while (dphi > Pi)
+            dphi -= 2 * Pi;
+        while (dphi < -Pi)
+            dphi += 2 * Pi;
+
+        return TrimmedLogistic(dphi, s, -Pi, Pi);
+    }
+
+    // Effective $h$ after elliptical cross-section scaling.
+    PBRT_CPU_GPU Float EffectiveH() const {
+        return Clamp(h * aspect_ratio, -1.0f, 1.0f);
+    }
+
+    // Compute $\gamma_o$, $\gamma_t$ and transmittance $T$ for the given
+    // $\sin\theta_o$ / $\cos\theta_o$. $T$ is attenuated by $\sigma_a$ along
+    // the refracted path through the cylinder.
+    PBRT_CPU_GPU void ComputeGammaT(Float sinTheta_o, Float cosTheta_o, Float &gamma_o,
+                                    Float &gamma_t, SampledSpectrum &T) const {
+        gamma_o = SafeASin(EffectiveH());
+        Float sinTheta_t = sinTheta_o / eta;
+        Float cosTheta_t = SafeSqrt(1 - Sqr(sinTheta_t));
+        Float etap = SafeSqrt(Sqr(eta) - Sqr(sinTheta_o)) / cosTheta_o;
+        Float sinGamma_t = EffectiveH() / etap;
+        Float cosGamma_t = SafeSqrt(1 - Sqr(sinGamma_t));
+        gamma_t = SafeASin(sinGamma_t);
+        T = Exp(-sigma_a * (2 * cosGamma_t / cosTheta_t));
+    }
+
+    // Lobe weights $c_i$ from Fresnel factors and user multipliers.
+    // $c_0 = \text{reflection} \cdot F$,
+    // $c_1 = \text{transmission} \cdot (1-F)$,
+    // $c_2 = \text{secondary\_reflection} \cdot F \cdot (1-F)$.
+    // Disabled lobes are zeroed by _sampleFlags_.
+    PBRT_CPU_GPU pstd::array<SampledSpectrum, pMax> ComputeLobeWeights(
+        Float cosTheta_o, BxDFReflTransFlags sampleFlags) const {
+        Float cosGamma_o = SafeSqrt(1 - Sqr(EffectiveH()));
+        Float f = FrDielectric(cosTheta_o * cosGamma_o, eta);
+        pstd::array<SampledSpectrum, pMax> c;
+        c[0] = SampledSpectrum(reflection * f);
+        c[1] = SampledSpectrum(transmission * (1 - f));
+        c[2] = SampledSpectrum(secondary_reflection * f * (1 - f));
+        if (!(sampleFlags & BxDFReflTransFlags::Reflection))
+            c[0] = SampledSpectrum(0.);
+        if (!(sampleFlags & BxDFReflTransFlags::Transmission)) {
+            c[1] = SampledSpectrum(0.);
+            c[2] = SampledSpectrum(0.);
+        }
+        return c;
+    }
+
+    // PrincipledHairBxDF Private Members
+    Float h, eta;
+    SampledSpectrum sigma_a;
+    Float roughness, radial_roughness, aspect_ratio;
+    Float reflection, transmission, secondary_reflection;
+    Float v;
+    Float s;
+};
+#endif
+
 // MeasuredBxDF Definition
 class MeasuredBxDF {
   public:

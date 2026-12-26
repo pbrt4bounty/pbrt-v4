@@ -436,6 +436,98 @@ class HairMaterial {
     FloatTexture beta_m, beta_n, alpha;
 };
 
+#if defined(PBRT_WITH_PRINCIPLED)
+// PrincipledHairMaterial Definition
+class PrincipledHairMaterial {
+  public:
+    using BxDF = PrincipledHairBxDF;
+    using BSSRDF = void;
+
+    // PrincipledHairMaterial Public Methods
+    PrincipledHairMaterial(SpectrumTexture sigma_a, SpectrumTexture color,
+                           FloatTexture eumelanin, FloatTexture pheomelanin, FloatTexture eta,
+                           FloatTexture roughness, FloatTexture radial_roughness,
+                           FloatTexture aspect_ratio, FloatTexture reflection,
+                           FloatTexture transmission, FloatTexture secondary_reflection)
+        : sigma_a(sigma_a),
+          color(color),
+          eumelanin(eumelanin),
+          pheomelanin(pheomelanin),
+          eta(eta),
+          roughness(roughness),
+          radial_roughness(radial_roughness),
+          aspect_ratio(aspect_ratio),
+          reflection(reflection),
+          transmission(transmission),
+          secondary_reflection(secondary_reflection) {}
+
+    static const char *Name() { return "PrincipledHairMaterial"; }
+
+    template <typename TextureEvaluator>
+    PBRT_CPU_GPU bool CanEvaluateTextures(TextureEvaluator texEval) const {
+        return texEval.CanEvaluate(
+                   {eumelanin, pheomelanin, eta, roughness, radial_roughness, aspect_ratio,
+                    reflection, transmission, secondary_reflection},
+                   {sigma_a, color});
+    }
+
+    template <typename TextureEvaluator>
+    PBRT_CPU_GPU PrincipledHairBxDF GetBxDF(TextureEvaluator texEval,
+                                            MaterialEvalContext ctx, SampledWavelengths &lambda) const {
+        Float rough = std::max<Float>(1e-2, std::min<Float>(1.0, texEval(roughness, ctx)));
+        Float rrough = std::max<Float>(1e-2, std::min<Float>(1.0, texEval(radial_roughness, ctx)));
+        Float a = std::max<Float>(0.1, std::min<Float>(10.0, texEval(aspect_ratio, ctx)));
+        Float refl = std::max<Float>(0.0, std::min<Float>(1.0, texEval(reflection, ctx)));
+        Float trans = std::max<Float>(0.0, std::min<Float>(1.0, texEval(transmission, ctx)));
+        Float sec = std::max<Float>(0.0, std::min<Float>(1.0, texEval(secondary_reflection, ctx)));
+        Float e = texEval(eta, ctx);
+
+        SampledSpectrum sig_a;
+        if (sigma_a)
+            sig_a = ClampZero(texEval(sigma_a, ctx, lambda));
+        else if (color) {
+            SampledSpectrum c = Clamp(texEval(color, ctx, lambda), 0, 1);
+            // Reuse HairBxDF::SigmaAFromReflectance; radial_roughness stands
+            // in for beta_n (see proposal, decision 2).
+            sig_a = HairBxDF::SigmaAFromReflectance(c, rrough, lambda);
+        } else {
+            CHECK(eumelanin || pheomelanin);
+            sig_a = HairBxDF::SigmaAFromConcentration(
+                        std::max(Float(0), eumelanin ? texEval(eumelanin, ctx) : 0),
+                        std::max(Float(0), pheomelanin ? texEval(pheomelanin, ctx) : 0))
+                        .Sample(lambda);
+        }
+
+        // Offset along width
+        Float h = -1 + 2 * ctx.uv[1];
+        return PrincipledHairBxDF(h, e, sig_a, rough, rrough, a, refl, trans, sec);
+    }
+
+    static PrincipledHairMaterial *Create(const TextureParameterDictionary &parameters,
+                                           const FileLoc *loc, Allocator alloc);
+
+    PBRT_CPU_GPU
+    FloatTexture GetDisplacement() const { return nullptr; }
+    PBRT_CPU_GPU
+    const Image *GetNormalMap() const { return nullptr; }
+
+    template <typename TextureEvaluator>
+    PBRT_CPU_GPU void GetBSSRDF(TextureEvaluator texEval, MaterialEvalContext ctx,
+                                SampledWavelengths &lambda) const {}
+
+    PBRT_CPU_GPU static constexpr bool HasSubsurfaceScattering() { return false; }
+
+    std::string ToString() const;
+
+  private:
+    // PrincipledHairMaterial Private Data
+    SpectrumTexture sigma_a, color;
+    FloatTexture eumelanin, pheomelanin, eta;
+    FloatTexture roughness, radial_roughness, aspect_ratio;
+    FloatTexture reflection, transmission, secondary_reflection;
+};
+#endif
+
 // DiffuseMaterial Definition
 class DiffuseMaterial {
   public:

@@ -40,7 +40,7 @@ My small contributions..
     
   - Added support to use the binary hair definition files from Cem Yuksel format( only for CPU..) https://github.com/cemyuksel/cyCodeBase.
 
-  - Extended the previously added support to [GuidedBufferFilm](https://github.com/pbrt4bounty/pbrt-v4/commit/b067593d49f473020c7152361bc789b2d18c447a) for AOV's, also to [RGBFilm](https://github.com/pbrt4bounty/pbrt-v4/commit/0a33de4b337fdb71f49a776e6e6ebbc31180139c), intended to improve the denoising results.
+  - Extended the support to for AOV's, also to [RGBFilm](https://github.com/pbrt4bounty/pbrt-v4/commit/0a33de4b337fdb71f49a776e6e6ebbc31180139c), intended to improve the denoising results.
 
     | Only 'Beauty'                            | With 'Albedo' and 'Normal'                       |
     | ---------------------------------------- | ------------------------------------------------ |
@@ -48,5 +48,11 @@ My small contributions..
 
     
 
-  - (w.i.p)
+  - Added a custom implementation of Principled Hair material
+
+  - Expand Disney shader implementation from a Pbrt-v4 fork(link)
+
+  - Added support for Optix Hair intended to improve performance on GPU hair rendering
+
+  - Extend the OSL support added from a Pbrt-v4 fork(link)
 
