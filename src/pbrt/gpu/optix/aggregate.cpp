@@ -157,7 +157,7 @@ OptixTraversableHandle OptiXAggregate::buildOptixBVH(
     CUDA_CHECK(cudaMemcpyAsync(&compactedSize, compactedSizePtr, sizeof(uint64_t),
                                cudaMemcpyDeviceToHost, buildStream));
     CUDA_CHECK(cudaStreamSynchronize(buildStream));
-
+    /*
     LOG_VERBOSE("buildOptixBVH: compactedSize=%llu outputSizeInBytes=%llu "
                 "numBuildInputs=%zu -> %s",
                 (unsigned long long)compactedSize,
@@ -165,7 +165,7 @@ OptixTraversableHandle OptiXAggregate::buildOptixBVH(
                 buildInputs.size(),
                 compactedSize < blasBufferSizes.outputSizeInBytes ? "compacting"
                                                                   : "no compaction");
-
+    */
     if (compactedSize >= blasBufferSizes.outputSizeInBytes) {
         // No need to compact...
         gpuBVHBytes += blasBufferSizes.outputSizeInBytes;
@@ -1027,13 +1027,12 @@ OptiXAggregate::BVH OptiXAggregate::buildBVHForBLPs(
     return bvh;
 }
 
-// True when a "sphere" shape is complete (no z/phi clipping) and its
+// True when an "optixsphere" shape is complete (no z/phi clipping) and its
 // renderFromObject transform scales uniformly; then it can use the
 // native sphere primitive. The scale is the rendered radius factor.
 static bool IsNativeSphere(const ShapeSceneEntity &s, Float &scale) {
-    if (s.name != "sphere" || !s.renderFromObject) {
-        LOG_VERBOSE("IsNativeSphere: %s rejected (renderFromObject=%p)",
-                    s.name, s.renderFromObject);
+    if (s.name != "optixsphere" || !s.renderFromObject) {
+        //LOG_VERBOSE("IsNativeSphere: %s rejected (renderFromObject=%p)", s.name, s.renderFromObject);
         return false;
     }
 
@@ -1113,7 +1112,7 @@ OptiXAggregate::BVH OptiXAggregate::buildBVHForSpheres(
             s.name, s.renderFromObject, s.objectFromRender, s.reverseOrientation,
             s.parameters, floatTextures, &s.loc, alloc);
         if (shapeVec.empty()) {
-            Warning(&s.loc, "sphere: Shape::Create failed; skipping this sphere.");
+            Warning(&s.loc, "optixsphere: Shape::Create failed; skipping this sphere.");
             continue;
         }
         CHECK_EQ(1, shapeVec.size());
@@ -1124,8 +1123,8 @@ OptiXAggregate::BVH OptiXAggregate::buildBVHForSpheres(
         Point3f center = (*s.renderFromObject)(Point3f(0, 0, 0));
         centers.push_back(center);
         radii.push_back(radius * scale);
-        LOG_VERBOSE("buildBVHForSpheres: %s center=(%f,%f,%f) radius=%f scale=%f renderedRadius=%f",
-                    s.name, center.x, center.y, center.z, radius, scale, radius * scale);
+        //LOG_VERBOSE("buildBVHForSpheres: %s center=(%f,%f,%f) radius=%f scale=%f renderedRadius=%f",
+        //            s.name, center.x, center.y, center.z, radius, scale, radius * scale);
         bvh.bounds = Union(bvh.bounds, shapeVec[0].Bounds());
 
         Material material = getMaterial(s, namedMaterials, materials);
@@ -1231,9 +1230,10 @@ OptiXAggregate::BVH OptiXAggregate::buildBVHForQuadrics(
     int nQuadrics = 0;
     for (size_t shapeIndex = 0; shapeIndex < shapes.size(); ++shapeIndex) {
         const auto &s = shapes[shapeIndex];
-        if ((s.name == "sphere" || s.name == "cylinder" || s.name == "disk")) {
+        if ((s.name == "sphere" || s.name == "cylinder" || s.name == "disk" ||
+             s.name == "optixsphere")) {
             Float scale;
-            if (s.name == "sphere" && IsNativeSphere(s, scale))
+            if (s.name == "optixsphere" && IsNativeSphere(s, scale))
                 continue;  // handled by buildBVHForSpheres
             ++nQuadrics;
         }
@@ -1254,12 +1254,16 @@ OptiXAggregate::BVH OptiXAggregate::buildBVHForQuadrics(
     int quadricIndex = 0;
     for (size_t shapeIndex = 0; shapeIndex < shapes.size(); ++shapeIndex) {
         const auto &s = shapes[shapeIndex];
-        if (s.name != "sphere" && s.name != "cylinder" && s.name != "disk")
+        if (s.name != "sphere" && s.name != "cylinder" && s.name != "disk" &&
+            s.name != "optixsphere")
             continue;
-        if (s.name == "sphere") {
+        if (s.name == "optixsphere") {
             Float scale;
             if (IsNativeSphere(s, scale))
                 continue;  // handled by buildBVHForSpheres
+            Warning(&s.loc,
+                    "optixsphere: not eligible for the native sphere primitive "
+                    "(clipped or non-uniform scale); using the quadric path.");
         }
 
         pstd::vector<Shape> shapes = Shape::Create(
@@ -1777,7 +1781,7 @@ OptixProgramGroup OptiXAggregate::createIntersectionPG(const char *closest,
 }
 
 // Creates a hit group program group for native primitives with builtin
-// intersection (optixcurve: cubic B-splines; optixSphere: spheres): the
+// intersection (optixcurve: cubic B-splines; optixsphere: spheres): the
 // closest hit and any hit programs come from optixModule, but the
 // intersection program is the given builtin module (entryFunctionNameIS
 // left null), following the OptiX SDK optixHair/optixSphere samples.
@@ -1878,7 +1882,7 @@ OptiXAggregate::OptiXAggregate(
     //     createBuiltinISModule(optixContext, OPTIX_PRIMITIVE_TYPE_ROUND_QUADRATIC_BSPLINE);
     builtinISModuleCubic =
         createBuiltinISModule(optixContext, OPTIX_PRIMITIVE_TYPE_ROUND_CUBIC_BSPLINE);
-    // Builtin intersection module for native spheres ("optixSphere"), as in
+    // Builtin intersection module for native spheres ("optixsphere"), as in
     // the OptiX SDK sample: without it the sphere GAS has no intersection
     // program and no sphere hit is ever reported.
     builtinISModuleSphere =
@@ -2043,7 +2047,8 @@ OptiXAggregate::OptiXAggregate(
     // Build top-level acceleration structures for non-instanced shapes
     LOG_VERBOSE("Starting to create shapes and acceleration structures");
     for (const auto &shape : scene.shapes)
-        if (shape.name != "sphere" && shape.name != "cylinder" && shape.name != "disk" &&
+        if (shape.name != "sphere" && shape.name != "optixsphere" &&
+            shape.name != "cylinder" && shape.name != "disk" &&
             shape.name != "trianglemesh" && shape.name != "plymesh" &&
             shape.name != "loopsubdiv" && shape.name != "bilinearmesh" &&
             shape.name != "curve" && shape.name != "optixcurve")
@@ -2093,9 +2098,9 @@ OptiXAggregate::OptiXAggregate(
             hitPGRandomHitSphere, textures.floatTextures, namedMaterials, materials,
             media, shapeIndexToAreaLights, threadAllocators, threadCUDAStreams);
         int sphereSBTOffset = addHGRecords(sphereBVH);
-        LOG_VERBOSE("sphereJob: traversableHandle=%llu sbtOffset=%d",
-                    static_cast<unsigned long long>(sphereBVH.traversableHandle),
-                    sphereSBTOffset);
+        //LOG_VERBOSE("sphereJob: traversableHandle=%llu sbtOffset=%d",
+        //            static_cast<unsigned long long>(sphereBVH.traversableHandle),
+        //            sphereSBTOffset);
         return new GAS{std::move(sphereBVH), sphereSBTOffset};
     });
 
@@ -2253,9 +2258,9 @@ OptiXAggregate::OptiXAggregate(
     for (AsyncJob<GAS *> *job : {triJob, blpJob, quadricJob, sphereJob, curveJob}) {
         GAS *gas = job->GetResult();
         if (gas->bvh.traversableHandle) {
-            LOG_VERBOSE("IAS: adding GAS handle=%llu sbtOffset=%d",
-                        static_cast<unsigned long long>(gas->bvh.traversableHandle),
-                        gas->sbtOffset);
+            //LOG_VERBOSE("IAS: adding GAS handle=%llu sbtOffset=%d",
+            //            static_cast<unsigned long long>(gas->bvh.traversableHandle),
+            //            gas->sbtOffset);
             gasInstance.traversableHandle = gas->bvh.traversableHandle;
             gasInstance.sbtOffset = gas->sbtOffset;
             iasInstances.push_back(gasInstance);
