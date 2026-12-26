@@ -125,6 +125,21 @@ class OptiXAggregate : public WavefrontAggregate {
         ThreadLocal<Allocator> &threadAllocators,
         ThreadLocal<cudaStream_t> &threadCUDAStreams);
 
+    // Native OptiX sphere GAS (OPTIX_BUILD_INPUT_TYPE_SPHERES): one build
+    // input for all complete, uniformly-scaled spheres. Clipped or
+    // non-uniform spheres stay in buildBVHForQuadrics.
+    static BVH buildBVHForSpheres(
+        const std::vector<ShapeSceneEntity> &shapes, OptixDeviceContext optixContext,
+        const OptixProgramGroup &intersectPG, const OptixProgramGroup &shadowPG,
+        const OptixProgramGroup &randomHitPG,
+        const std::map<std::string, FloatTexture> &floatTextures,
+        const std::map<std::string, Material> &namedMaterials,
+        const std::vector<Material> &materials,
+        const std::map<std::string, Medium> &media,
+        const std::map<int, pstd::vector<Light> *> &shapeIndexToAreaLights,
+        ThreadLocal<Allocator> &threadAllocators,
+        ThreadLocal<cudaStream_t> &threadCUDAStreams);
+
     // Native OptiX curve geometry for "optixcurve" shapes (see resumen_gpu_hair.md,
     // stages 4-5). Builds the curve GAS and packs one hit group record per shape
     // for each of the intersect/shadow/randomHit program groups.
@@ -150,10 +165,12 @@ class OptiXAggregate : public WavefrontAggregate {
     OptixProgramGroup createMissPG(const char *entrypoint) const;
     OptixProgramGroup createIntersectionPG(const char *closest, const char *any,
                                            const char *intersect) const;
-    // Hit group using the builtin intersection module for cubic B-spline curves
-    // (optixcurve); see createBuiltinISHitGroupPG in aggregate.cpp.
+    // Hit group using a builtin intersection module (optixcurve: cubic
+    // B-splines; optixSphere: spheres); see createBuiltinISHitGroupPG in
+    // aggregate.cpp.
     OptixProgramGroup createBuiltinISHitGroupPG(const char *closest,
-                                                const char *any) const;
+                                                const char *any,
+                                                OptixModule isModule) const;
 
     static OptixTraversableHandle buildOptixBVH(
         OptixDeviceContext optixContext, const std::vector<OptixBuildInput> &buildInputs,
@@ -168,6 +185,7 @@ class OptiXAggregate : public WavefrontAggregate {
     // Deactivated for now (future expansion): quadratic builtin module.
     // OptixModule builtinISModuleQuadratic = {};
     OptixModule builtinISModuleCubic = {};
+    OptixModule builtinISModuleSphere = {};
     OptixPipeline optixPipeline;
 
     struct ParamBufferState {
