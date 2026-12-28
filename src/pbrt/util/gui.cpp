@@ -344,6 +344,7 @@ DisplayState GUI::RefreshDisplay(int sample, int pixelsamples) {
                           ImGuiWindowFlags_NoTitleBar)) {
         // Animate a simple progress bar
         ImGui::ProgressBar(progress, ImVec2(0.0f, 0.0f));
+        ImGui::SameLine();
         ImGui::Text("Rendered %s of %s samples.", std::to_string(sample).c_str(),
                     std::to_string(pixelsamples).c_str());
     }
